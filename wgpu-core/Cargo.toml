@@ -204,3 +204,11 @@ portable-atomic = { workspace = true, optional = true }
 
 [build-dependencies]
 cfg_aliases.workspace = true
+
+# Mythics: marks this crate as the changed one, so that a build can say which
+# crates it is made of, and is the one place it and the engine both see. The
+# crate is the engine's (engine/crates/mythics_patches in the project folder,
+# beside which this repository is checked out as third_party/wgpu).
+[dependencies.mythics_patches]
+path = "../../../engine/crates/mythics_patches"
+features = ["wgpu-core"]

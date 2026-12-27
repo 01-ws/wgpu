@@ -2720,14 +2720,17 @@ pub(super) fn encode_render_pass(
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
 
-    {
-        let transit = encoder
-            .open_pass(hal_label(
-                Some("(wgpu internal) Pre Pass"),
-                device.instance_flags,
-            ))
-            .map_pass_err(pass_scope)?;
+    // What has to run ahead of the pass goes in a "Pre Pass" command buffer
+    // put in front of the pass's own. It is opened by the first of the four
+    // steps below that has something to record, in the order they had, and
+    // not at all for a pass that needs none of them: the pass's command
+    // buffer then follows the one before it directly.
+    if crate::command::EAGER_PRE_PASS.load(core::sync::atomic::Ordering::Relaxed) {
+        encoder.open_pre_pass().map_pass_err(pass_scope)?;
+    }
 
+    if !pending_discard_init_fixups.is_empty() {
+        let transit = encoder.open_pre_pass().map_pass_err(pass_scope)?;
         fixup_discarded_surfaces(
             pending_discard_init_fixups.into_iter(),
             transit,
@@ -2735,34 +2738,42 @@ pub(super) fn encode_render_pass(
             device,
             parent_state.snatch_guard,
         );
+    }
 
+    if !pending_query_resets.is_empty() {
+        let transit = encoder.open_pre_pass().map_pass_err(pass_scope)?;
         pending_query_resets
             .reset_queries(transit, parent_state.snatch_guard)
             .map_pass_err(pass_scope)?;
-
-        CommandEncoder::insert_barriers_from_scope(
-            transit,
-            tracker,
-            &scope,
-            parent_state.snatch_guard,
-        );
-
-        if let Some(ref indirect_validation) = device.indirect_validation {
-            indirect_validation
-                .draw
-                .inject_validation_pass(
-                    device,
-                    parent_state.snatch_guard,
-                    parent_state.indirect_draw_validation_resources,
-                    parent_state.temp_resources,
-                    transit,
-                    indirect_draw_validation_batcher,
-                )
-                .map_pass_err(pass_scope)?;
-        }
     }
 
-    encoder.close_and_swap().map_pass_err(pass_scope)?;
+    // As `CommandEncoder::insert_barriers_from_scope`, with the command buffer
+    // opened only if the scope left a transition to record.
+    tracker.buffers.set_from_usage_scope(&scope.buffers);
+    tracker.textures.set_from_usage_scope(&scope.textures);
+    if tracker.buffers.has_pending_transitions() || tracker.textures.has_pending_transitions() {
+        let transit = encoder.open_pre_pass().map_pass_err(pass_scope)?;
+        CommandEncoder::drain_barriers(transit, tracker, parent_state.snatch_guard);
+    }
+
+    if let Some(ref indirect_validation) = device.indirect_validation {
+        let transit = encoder.open_pre_pass().map_pass_err(pass_scope)?;
+        indirect_validation
+            .draw
+            .inject_validation_pass(
+                device,
+                parent_state.snatch_guard,
+                parent_state.indirect_draw_validation_resources,
+                parent_state.temp_resources,
+                transit,
+                indirect_draw_validation_batcher,
+            )
+            .map_pass_err(pass_scope)?;
+    }
+
+    if encoder.is_open {
+        encoder.close_and_swap().map_pass_err(pass_scope)?;
+    }
 
     Ok(())
 }

@@ -1358,6 +1358,8 @@ impl Queue {
             .map_err(|(index, e)| (index, e.into()))?;
         let submit_index = submission.index;
 
+        // bevy-render-targets patch: the three parts of a submission, timed.
+        let since = mythics_patches::clock_start();
         let res = 'error: {
             let mut used_surface_textures = track::TextureUsageScope::default();
 
@@ -1526,12 +1528,16 @@ impl Queue {
                 }
             }
 
+            mythics_patches::clock(1, since);
+            let since = mythics_patches::clock_start();
             let pending_writes = self.pending_writes.lock();
 
             let SubmissionResult { snatch_guard } = match submission.submit(pending_writes) {
                 Ok(result) => result,
                 Err(e) => break 'error Err(e.into()),
             };
+            mythics_patches::clock(2, since);
+            let since = mythics_patches::clock_start();
 
             profiling::scope!("cleanup");
 
@@ -1552,6 +1558,7 @@ impl Queue {
                 }
                 Err(WaitIdleError::Timeout) => unreachable!("Cannot get Timeout from Poll"),
             };
+            mythics_patches::clock(3, since);
 
             Ok(closures)
         };
@@ -2105,11 +2112,34 @@ fn validate_command_buffer(
         // WebGPU requires that we check every bind group referenced during
         // encoding, even ones that may have been replaced before being used.
         // TODO(<https://github.com/gfx-rs/wgpu/issues/8510>): Optimize this.
+        //
+        // `try_raw` walks every buffer and every texture view of the bind
+        // group, and the list holds a bind group once for each time it was
+        // set, so that is every resource of every bind group, once a
+        // `set_bind_group`, in every command buffer of every frame.
+        //
+        // What a pass made the GPU use is already checked above: a render
+        // pass merges a bind group's buffers and textures into the command
+        // buffer's trackers when it is set, a compute pass when a dispatch
+        // uses it, and both loops above went over those. What is left for
+        // this one is the bind group's own descriptor set, which is destroyed
+        // (some time after a resource of it is) while a finished command
+        // buffer can still name it. So only that is looked at, unless
+        // `CHECK_ALL_OF_EVERY_BIND_GROUP` is set.
+        //
+        // The one difference: a bind group set in a compute pass and replaced
+        // before any dispatch, with a resource destroyed since, no longer
+        // fails the submission. Nothing recorded uses it.
         {
             profiling::scope!("bind groups");
+            let all = CHECK_ALL_OF_EVERY_BIND_GROUP.load(Ordering::Relaxed);
             for bind_group in &cmd_buf_data.trackers.bind_groups {
-                // This checks the bind group and all resources it references.
-                bind_group.try_raw(snatch_guard)?;
+                if all {
+                    // This checks the bind group and all resources it references.
+                    bind_group.try_raw(snatch_guard)?;
+                } else if bind_group.raw.get(snatch_guard).is_none() {
+                    return Err(DestroyedResourceError(bind_group.error_ident()).into());
+                }
             }
         }
 
@@ -2121,3 +2151,9 @@ fn validate_command_buffer(
     }
     Ok(())
 }
+
+/// Set, a submission checks every resource of every bind group its command
+/// buffers set, as wgpu 30.0.2 does (see `validate_command_buffer`). For
+/// comparing the two in one run; read once for each command buffer.
+pub static CHECK_ALL_OF_EVERY_BIND_GROUP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);

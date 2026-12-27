@@ -930,31 +930,59 @@ pub(super) fn encode_compute_pass(
     // Create a new command encoder, which we will insert _before_ the body of the compute pass.
     //
     // Use that buffer to insert barriers and clear discarded images.
-    let transit = parent_state
-        .raw_encoder
-        .open_pass(hal_label(
-            Some("(wgpu internal) Pre Pass"),
-            device.instance_flags,
-        ))
-        .map_pass_err(pass_scope)?;
-    fixup_discarded_surfaces(
-        pending_discard_init_fixups.into_iter(),
-        transit,
-        &mut parent_state.tracker.textures,
-        device,
-        parent_state.snatch_guard,
-    );
-    CommandEncoder::insert_barriers_from_tracker(
-        transit,
-        parent_state.tracker,
-        &intermediate_trackers,
-        parent_state.snatch_guard,
-    );
-    // Close the command encoder, and swap it with the previous.
+    //
+    // It is opened by the first of the two steps that has something to record,
+    // and not at all for a pass that needs neither: the pass's command buffer
+    // then follows the one before it directly.
+    if crate::command::EAGER_PRE_PASS.load(core::sync::atomic::Ordering::Relaxed) {
+        parent_state
+            .raw_encoder
+            .open_pre_pass()
+            .map_pass_err(pass_scope)?;
+    }
+
+    if !pending_discard_init_fixups.is_empty() {
+        let transit = parent_state
+            .raw_encoder
+            .open_pre_pass()
+            .map_pass_err(pass_scope)?;
+        fixup_discarded_surfaces(
+            pending_discard_init_fixups.into_iter(),
+            transit,
+            &mut parent_state.tracker.textures,
+            device,
+            parent_state.snatch_guard,
+        );
+    }
+
+    // The barriers between what the encoder had recorded before the pass and
+    // what the pass starts from, with the command buffer opened only if there
+    // is one to record.
     parent_state
-        .raw_encoder
-        .close_and_swap()
-        .map_pass_err(pass_scope)?;
+        .tracker
+        .buffers
+        .set_from_tracker(&intermediate_trackers.buffers);
+    parent_state
+        .tracker
+        .textures
+        .set_from_tracker(&intermediate_trackers.textures);
+    if parent_state.tracker.buffers.has_pending_transitions()
+        || parent_state.tracker.textures.has_pending_transitions()
+    {
+        let transit = parent_state
+            .raw_encoder
+            .open_pre_pass()
+            .map_pass_err(pass_scope)?;
+        CommandEncoder::drain_barriers(transit, parent_state.tracker, parent_state.snatch_guard);
+    }
+
+    // Close the command encoder, and swap it with the previous.
+    if parent_state.raw_encoder.is_open {
+        parent_state
+            .raw_encoder
+            .close_and_swap()
+            .map_pass_err(pass_scope)?;
+    }
 
     Ok(())
 }

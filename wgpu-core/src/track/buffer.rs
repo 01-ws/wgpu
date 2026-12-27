@@ -337,6 +337,12 @@ impl BufferTracker {
         self.metadata.owned_resources()
     }
 
+    /// Whether [`Self::set_from_tracker`] or [`Self::set_from_usage_scope`]
+    /// left transitions for [`Self::drain_transitions`].
+    pub fn has_pending_transitions(&self) -> bool {
+        !self.temp.is_empty()
+    }
+
     /// Drains all currently pending transitions.
     pub fn drain_transitions<'a, 'b: 'a>(
         &'b mut self,

@@ -650,6 +650,12 @@ pub(crate) struct InnerCommandEncoder {
     pub(crate) label: String,
 }
 
+/// Set, every render and compute pass gets its "Pre Pass" command buffer, as in
+/// wgpu 30.0.2, whether or not anything is recorded in it. For comparing the
+/// two in one run; read once for each pass.
+pub static EAGER_PRE_PASS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 impl InnerCommandEncoder {
     /// Finish the current command buffer and insert it just before
     /// the last element in [`self.list`][l].
@@ -773,6 +779,20 @@ impl InnerCommandEncoder {
         }
 
         Ok(())
+    }
+
+    /// The "Pre Pass" command buffer that goes in front of a render or compute
+    /// pass's own, opened when the first thing is recorded in it: a pass that
+    /// needs no texture cleared, no query reset, no barrier and no indirect
+    /// validation ahead of it gets none.
+    ///
+    /// The caller closes it with [`Self::close_and_swap`] if `is_open` says
+    /// one was opened.
+    pub(crate) fn open_pre_pass(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+        if self.is_open {
+            return Ok(self.raw.as_mut());
+        }
+        self.open_pass(Some("(wgpu internal) Pre Pass"))
     }
 
     /// If the command encoder is not open, begin recording a new command buffer.
@@ -1052,20 +1072,6 @@ impl CommandEncoder {
             beginning_of_pass_write_index,
             end_of_pass_write_index,
         })
-    }
-
-    pub(crate) fn insert_barriers_from_tracker(
-        raw: &mut dyn hal::DynCommandEncoder,
-        base: &mut Tracker,
-        head: &Tracker,
-        snatch_guard: &SnatchGuard,
-    ) {
-        profiling::scope!("insert_barriers");
-
-        base.buffers.set_from_tracker(&head.buffers);
-        base.textures.set_from_tracker(&head.textures);
-
-        Self::drain_barriers(raw, base, snatch_guard);
     }
 
     pub(crate) fn insert_barriers_from_scope(
