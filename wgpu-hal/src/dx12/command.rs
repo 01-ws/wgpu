@@ -389,10 +389,23 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
+        if super::suballocation::live::on() {
+            super::suballocation::live::named("list", label);
+        }
+        // bevy-render-targets patch: a loss on purpose (`BRT_TEST_DEVICE_LOSS`).
+        if crate::test_device_loss() {
+            return Err(crate::DeviceError::Lost);
+        }
+        // bevy-render-targets patch: the list is recorded on one of the device's allocators
+        // (see `AllocatorPool`).
+        let (lease, allocator) = self.command_pools.lease(&self.device)?;
+        let allocator = &allocator;
         let list = loop {
-            if let Some(list) = self.free_lists.pop() {
+            if let Some(list) = self.command_pools.pop_list() {
                 // TODO: Is an error expected here and should we print it?
-                let reset_result = unsafe { list.Reset(&self.allocator, None) };
+                let timed = super::suballocation::live::Timed::start(&super::suballocation::live::T_LIST_RESET);
+                let reset_result = unsafe { list.Reset(allocator, None) };
+                drop(timed);
                 if reset_result.is_ok() {
                     break Some(list);
                 }
@@ -404,11 +417,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let list = if let Some(list) = list {
             list
         } else {
+            super::suballocation::live::LISTS_MADE
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let _timed = super::suballocation::live::Timed::start(&super::suballocation::live::T_LIST_CREATE);
             unsafe {
                 self.device.CreateCommandList(
                     0,
                     Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    &self.allocator,
+                    allocator,
                     None,
                 )
             }
@@ -416,6 +432,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         };
 
         if let Some(label) = label {
+            let _timed = super::suballocation::live::Timed::start(&super::suballocation::live::T_NAME);
             list.set_name(label)?;
         }
 
@@ -425,27 +442,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.end_of_pass_timer_query = None;
 
         self.list = Some(list);
+        self.lease = Some(lease);
         Ok(())
     }
     unsafe fn discard_encoding(&mut self) {
         if let Some(list) = self.list.take() {
             if unsafe { list.Close() }.is_ok() {
-                self.free_lists.push(list);
+                self.command_pools.push_list(list);
             }
         }
+        self.lease = None;
     }
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
         let raw = self.list.take().unwrap();
-        unsafe { raw.Close() }.into_device_result("GraphicsCommandList::close")?;
-        Ok(super::CommandBuffer { raw })
+        let timed = super::suballocation::live::Timed::start(&super::suballocation::live::T_CLOSE);
+        let closed = unsafe { raw.Close() };
+        drop(timed);
+        if closed.is_err() {
+            super::log_removed_reason(&raw);
+        }
+        // A list that did not close gives its allocator up here, with what it recorded.
+        let lease = self.lease.take();
+        closed.into_device_result("GraphicsCommandList::close")?;
+        let mut lease = lease.ok_or(crate::DeviceError::Unexpected)?;
+        lease.recorded();
+        Ok(super::CommandBuffer { raw, lease })
     }
     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
         self.intermediate_copy_bufs.clear();
+        // bevy-render-targets patch: the lists go back to the device's pool, and each lets
+        // go of the allocator it was recorded on (see `CommandPools`).
         for cmd_buf in command_buffers {
-            self.free_lists.push(cmd_buf.raw);
-        }
-        if let Err(e) = unsafe { self.allocator.Reset() } {
-            log::error!("ID3D12CommandAllocator::Reset() failed with {e}");
+            let super::CommandBuffer { raw, lease } = cmd_buf;
+            self.command_pools.push_list(raw);
+            drop(lease);
         }
     }
 
@@ -892,6 +922,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         &mut self,
         desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
     ) -> Result<(), crate::DeviceError> {
+        if super::suballocation::live::on() {
+            super::suballocation::live::named("pass", desc.label);
+        }
         unsafe { self.begin_pass(super::PassKind::Render, desc.label) };
 
         // Start timestamp if any (before all other commands but after debug marker)
@@ -1539,6 +1572,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         &mut self,
         desc: &crate::ComputePassDescriptor<'a, super::QuerySet>,
     ) {
+        if super::suballocation::live::on() {
+            super::suballocation::live::named("compute", desc.label);
+        }
         unsafe { self.begin_pass(super::PassKind::Compute, desc.label) };
 
         if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {

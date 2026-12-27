@@ -388,10 +388,46 @@ pub enum DeviceError {
 }
 
 #[cfg(any(dx12, vulkan))]
+/// bevy-render-targets patch: says where an out-of-memory answer came from, the first
+/// few times. wgpu-core loses the device on most of them, and its message ("Out of
+/// memory") names neither the call nor the kind of memory.
+#[allow(dead_code, reason = "used by the backends that can run out")]
+pub(crate) fn note_out_of_memory(what: &dyn fmt::Debug) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static NOTED: AtomicU32 = AtomicU32::new(0);
+    if NOTED.fetch_add(1, Ordering::Relaxed) < 3 {
+        log::error!(
+            "out of memory: {what:?}, from\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
+}
+
+/// bevy-render-targets patch: `BRT_TEST_DEVICE_LOSS=<seconds>` has the backend answer,
+/// from that long after its first command buffer, as a driver that has lost the device
+/// answers: the next command buffer is refused with [`DeviceError::Lost`], and wgpu-core
+/// loses the device on it. For trying what an application does then, on any GPU.
+#[allow(dead_code, reason = "used by the backends that have it")]
+pub(crate) fn test_device_loss() -> bool {
+    static AT: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    let at = AT.get_or_init(|| {
+        let seconds = std::env::var("BRT_TEST_DEVICE_LOSS").ok()?.parse::<f32>().ok()?;
+        Some(std::time::Instant::now() + core::time::Duration::from_secs_f32(seconds.max(0.0)))
+    });
+    // Once for the process: a device made after the loss (an application that rebuilds
+    // its renderer in place) is a sound one.
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    at.is_some_and(|at| std::time::Instant::now() >= at)
+        && !DONE.swap(true, core::sync::atomic::Ordering::Relaxed)
+}
+
 impl From<gpu_allocator::AllocationError> for DeviceError {
     fn from(result: gpu_allocator::AllocationError) -> Self {
         match result {
-            gpu_allocator::AllocationError::OutOfMemory => Self::OutOfMemory,
+            gpu_allocator::AllocationError::OutOfMemory => {
+                note_out_of_memory(&"gpu-allocator: the driver gave no memory block");
+                Self::OutOfMemory
+            }
             gpu_allocator::AllocationError::FailedToMap(e) => {
                 log::error!("gpu-allocator: Failed to map: {e}");
                 Self::Lost

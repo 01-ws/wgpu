@@ -55,6 +55,23 @@ use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
 
 const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 1;
 
+/// bevy-render-targets patch: set, a swapchain on Windows is given its acquire
+/// fence in every present mode, as it was before; unset, the default, only in
+/// `Fifo` and `FifoRelaxed` (`swapchain/native.rs`, `AcquireWait`).
+///
+/// The fence is there to keep frames from being made faster than they are
+/// shown. In `Immediate` and `Mailbox` a frame is shown, or dropped, as soon
+/// as it is presented, so there is no such queue to hold back and the wait is
+/// only time added to each acquire (gfx-rs/wgpu#9559, #10714). What keeps the
+/// processor from running ahead of the GPU there is the wait an acquire makes
+/// for the submission that last drew on its semaphore's image, and the
+/// engine's own frame pacing.
+///
+/// Read when a surface is configured: a change takes effect at the next
+/// configuration (a resize, or a change of present mode).
+pub static ACQUIRE_FENCE_IN_EVERY_PRESENT_MODE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone, Debug)]
 pub struct Api;
 
@@ -518,6 +535,9 @@ struct DeviceShared {
     workarounds: Workarounds,
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
+    /// bevy-render-targets patch: the device's framebuffers, kept for as long as
+    /// their attachments' views live (see `FramebufferCache`).
+    framebuffers: Mutex<FramebufferCache>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 
@@ -531,6 +551,10 @@ struct DeviceShared {
 
     empty_descriptor_set_layout: vk::DescriptorSetLayout,
 
+    /// bevy-render-targets patch: the device's command pools, shared by its encoders one
+    /// command buffer at a time.
+    command_pools: Mutex<CommandPools>,
+
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
     drop_guard: Option<crate::DropGuard>,
@@ -538,6 +562,14 @@ struct DeviceShared {
 
 impl Drop for DeviceShared {
     fn drop(&mut self) {
+        // bevy-render-targets patch: every command buffer holds the device, so none is left.
+        for slot in self.command_pools.get_mut().slots.drain(..).flatten() {
+            unsafe { self.raw.destroy_command_pool(slot.raw, None) };
+        }
+        // bevy-render-targets patch: the framebuffers whose views were never destroyed.
+        for (_, raw) in self.framebuffers.get_mut().by_key.drain() {
+            unsafe { self.raw.destroy_framebuffer(raw, None) };
+        }
         for &raw in self.render_passes.lock().values() {
             unsafe { self.raw.destroy_render_pass(raw, None) };
         }
@@ -563,14 +595,135 @@ pub struct Device {
     #[cfg(feature = "renderdoc")]
     render_doc: crate::auxil::renderdoc::RenderDoc,
     counters: Arc<wgt::HalCounters>,
+    /// bevy-render-targets patch: see [`StagingPool`].
+    staging_pool: Mutex<StagingPool>,
     // Struct members are dropped from first to last, put the Device last to ensure that
     // all resources that depends on it are destroyed before it like the mem_allocator
     shared: Arc<DeviceShared>,
 }
 
 impl Drop for Device {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        // bevy-render-targets patch: the staging buffers kept idle go before the
+        // allocator their memory came from.
+        let classes = mem::take(&mut self.staging_pool.get_mut().classes);
+        for (raw, allocation, _) in classes.into_iter().flatten() {
+            unsafe { self.shared.raw.destroy_buffer(raw, None) };
+            if let Err(err) = self.mem_allocator.get_mut().free(allocation) {
+                log::warn!("Failed to free buffer allocation: {err}");
+            }
+        }
+    }
 }
+
+/// bevy-render-targets patch: staging buffers kept for reuse.
+///
+/// wgpu-core makes one staging buffer for every `Queue::write_buffer` and
+/// `Queue::write_texture` (and for a buffer mapped when it is created) and
+/// destroys it when its submission has finished. Here each is a
+/// `vkCreateBuffer`, the buffer's requirements asked for, an allocation taken
+/// under the allocator's lock with its name copied, a `vkBindBufferMemory`,
+/// and later a `vkDestroyBuffer` and the allocation given back: for a few
+/// hundred bytes written, some hundreds of times a frame. The DX12 backend
+/// has the same pool for the same reason (`dx12/suballocation.rs`,
+/// `UploadPool`).
+///
+/// Only buffers created with [`crate::MemoryFlags::TRANSIENT`] to be written
+/// by the processor and copied from, and nothing else, come here. wgpu-core
+/// sets that flag on its staging buffers alone, writes all it uses of one
+/// before it is used, and destroys it only after the GPU has finished with
+/// it, so one can be handed out again as it is. A buffer is of its class's
+/// size, the next power of two, which is more than was asked for.
+#[derive(Default)]
+struct StagingPool {
+    /// Idle buffers of each size class with the time they came back, oldest
+    /// first.
+    classes: [Vec<(vk::Buffer, gpu_allocator::vulkan::Allocation, std::time::Instant)>;
+        StagingPool::CLASSES],
+    last_trim: Option<std::time::Instant>,
+}
+
+impl StagingPool {
+    /// The smallest class (1 KiB).
+    const MIN_SHIFT: u32 = 10;
+    /// The largest class (4 MiB). Larger buffers are not kept.
+    const MAX_SHIFT: u32 = 22;
+    const CLASSES: usize = (Self::MAX_SHIFT - Self::MIN_SHIFT + 1) as usize;
+    /// How much idle memory one class may hold (and never fewer than four
+    /// buffers): 108 MiB over the thirteen classes at the very most, for the
+    /// five seconds after a burst of the largest writes.
+    const CLASS_BYTES: u64 = 8 << 20;
+    /// How many idle buffers one class may hold.
+    const CLASS_BUFFERS: u64 = 4096;
+    /// An idle buffer nobody has asked for in this long is released.
+    const MAX_IDLE: core::time::Duration = core::time::Duration::from_secs(5);
+    const TRIM_INTERVAL: core::time::Duration = core::time::Duration::from_millis(500);
+    /// Buffers released from one class in one trim, to spread the cost.
+    const TRIM_BATCH: usize = 64;
+
+    /// The class size for a buffer of `size` bytes, if such buffers are pooled.
+    fn class_size(size: u64) -> Option<u64> {
+        let class = size.max(1 << Self::MIN_SHIFT).checked_next_power_of_two()?;
+        (class <= 1 << Self::MAX_SHIFT).then_some(class)
+    }
+
+    fn index(class_size: u64) -> usize {
+        (class_size.trailing_zeros() - Self::MIN_SHIFT) as usize
+    }
+
+    fn take(&mut self, class_size: u64) -> Option<(vk::Buffer, gpu_allocator::vulkan::Allocation)> {
+        let (raw, allocation, _) = self.classes[Self::index(class_size)].pop()?;
+        Some((raw, allocation))
+    }
+
+    /// Keeps a buffer for reuse. Buffers that are not kept are returned so the
+    /// caller can release them without holding the pool's lock.
+    fn put(
+        &mut self,
+        raw: vk::Buffer,
+        allocation: gpu_allocator::vulkan::Allocation,
+        class_size: u64,
+    ) -> Vec<(vk::Buffer, gpu_allocator::vulkan::Allocation)> {
+        let now = std::time::Instant::now();
+        let mut released = Vec::new();
+
+        let class = &mut self.classes[Self::index(class_size)];
+        let most = (Self::CLASS_BYTES / class_size).clamp(4, Self::CLASS_BUFFERS);
+        if (class.len() as u64) < most {
+            class.push((raw, allocation, now));
+        } else {
+            released.push((raw, allocation));
+        }
+
+        if self
+            .last_trim
+            .is_none_or(|last| now.duration_since(last) >= Self::TRIM_INTERVAL)
+        {
+            self.last_trim = Some(now);
+            for class in &mut self.classes {
+                let stale = class
+                    .partition_point(|&(_, _, idle_since)| {
+                        now.duration_since(idle_since) > Self::MAX_IDLE
+                    })
+                    .min(Self::TRIM_BATCH);
+                released.extend(
+                    class
+                        .drain(..stale)
+                        .map(|(raw, allocation, _)| (raw, allocation)),
+                );
+            }
+        }
+
+        released
+    }
+}
+
+/// bevy-render-targets patch: set, no staging buffer is taken from or kept in
+/// the device's pool (see `StagingPool`): each is made and destroyed, as in
+/// wgpu 30.0.2. For comparing the two in one run; read at each creation and
+/// destruction, and safe to change at any time.
+pub static STAGING_BUFFERS_NOT_KEPT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Semaphores for forcing queue submissions to run in order.
 ///
@@ -732,6 +885,11 @@ enum BufferOwnership {
 pub struct Buffer {
     raw: vk::Buffer,
 
+    /// bevy-render-targets patch: for a staging buffer that goes back to the
+    /// device's pool when it is destroyed, the size of its class (see
+    /// `StagingPool`).
+    staging_class: Option<u64>,
+
     // This field must be last, because it may contain a `DropGuard` which needs to be dropped after all other fields.
     ownership: BufferOwnership,
 }
@@ -743,6 +901,7 @@ impl Buffer {
     pub unsafe fn from_raw(vk_buffer: vk::Buffer) -> Self {
         Self {
             raw: vk_buffer,
+            staging_class: None,
             ownership: BufferOwnership::RawHandle,
         }
     }
@@ -758,6 +917,7 @@ impl Buffer {
     ) -> Self {
         Self {
             raw: vk_buffer,
+            staging_class: None,
             ownership: BufferOwnership::External(crate::DropGuard::new(drop_callback)),
         }
     }
@@ -774,6 +934,7 @@ impl Buffer {
     ) -> Self {
         Self {
             raw: vk_buffer,
+            staging_class: None,
             ownership: BufferOwnership::Managed(Mutex::new(BufferMemoryBacking::VulkanMemory {
                 memory,
                 offset,
@@ -1023,6 +1184,65 @@ impl FramebufferKey {
     }
 }
 
+/// bevy-render-targets patch: the device's framebuffers.
+///
+/// wgpu keeps a framebuffer with the encoder that made it and destroys it when
+/// the encoder is reset, so every render pass of every frame is a
+/// `vkCreateFramebuffer` and a `vkDestroyFramebuffer`, for attachments that are
+/// the same views frame after frame. Here a framebuffer is kept with the
+/// device, under the key it always had, until one of its attachments' views is
+/// destroyed ([`DeviceShared::evict_framebuffers`]): what the module's page
+/// says above, and what wgpu did before it moved the cache to the encoder.
+///
+/// A view is destroyed only once no submitted command buffer uses it (the
+/// same holds for the view itself, which Vulkan forbids destroying under a
+/// pending command buffer), so no framebuffer is destroyed under one either.
+/// A pass whose attachment is a view made that frame (the swapchain's, or one
+/// a renderer makes anew each frame) still makes and destroys its framebuffer
+/// each frame: its key is new each frame.
+#[derive(Default)]
+struct FramebufferCache {
+    by_key: FastHashMap<FramebufferKey, vk::Framebuffer>,
+    /// For each view that is an attachment of a kept framebuffer, the keys of
+    /// those framebuffers.
+    by_view: FastHashMap<ResourceIdentity<vk::ImageView>, Vec<FramebufferKey>>,
+}
+
+impl FramebufferCache {
+    /// Takes out the framebuffers `view` is an attachment of, for the caller
+    /// to destroy.
+    fn evict(&mut self, view: ResourceIdentity<vk::ImageView>, evicted: &mut Vec<vk::Framebuffer>) {
+        let Some(keys) = self.by_view.remove(&view) else {
+            return;
+        };
+        for key in keys {
+            let Some(raw) = self.by_key.remove(&key) else {
+                continue;
+            };
+            evicted.push(raw);
+            // Its other attachments no longer name it.
+            for other in key.attachment_identities.iter() {
+                if *other == view {
+                    continue;
+                }
+                if let Some(others) = self.by_view.get_mut(other) {
+                    others.retain(|kept| *kept != key);
+                    if others.is_empty() {
+                        self.by_view.remove(other);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// bevy-render-targets patch: set, a framebuffer is kept with the encoder that
+/// made it and destroyed at the encoder's reset, as in wgpu 30.0.2, and not
+/// with the device (see `FramebufferCache`). For comparing the two in one run;
+/// read once for each render pass, and safe to change at any time.
+pub static FRAMEBUFFERS_PER_ENCODER: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// A texture view paired with its identity.
 #[derive(Copy, Clone)]
 struct IdentifiedTextureView {
@@ -1042,10 +1262,335 @@ struct TempTextureViewKey {
     depth_slice: u32,
 }
 
+/// One of the device's command pools.
+struct CommandPoolSlot {
+    raw: vk::CommandPool,
+    /// Every command buffer allocated from it.
+    all: Vec<vk::CommandBuffer>,
+    /// Those not begun since the pool's last reset: in the Vulkan "initial" state.
+    free: Vec<vk::CommandBuffer>,
+    /// A command buffer of it is being recorded: Vulkan allows one thread in a pool at a
+    /// time.
+    leased: bool,
+    /// It is in `CommandPools::ready`.
+    ready: bool,
+    /// Command buffers begun since its last reset.
+    recorded: u32,
+    /// Resets since it was made.
+    resets: u32,
+    /// Of those begun, the ones handed on that have not come back: the GPU may still be
+    /// running them, and the pool cannot be reset before it has.
+    outstanding: u32,
+}
+
+/// bevy-render-targets patch: the device's command pools, shared by its encoders one
+/// command buffer at a time.
+///
+/// Upstream gives every encoder a command pool of its own, with command buffers allocated
+/// 16 at a time and kept. wgpu-core records a command buffer for every pass and pools its
+/// encoders for good, so a scene with many views (the Atompunk Factory at night: 39 views
+/// with four compute passes each, 700 command buffers a frame) leaves 400 to 650 pools
+/// and more than 10,000 command buffers alive, three frames' worth of which are in use.
+///
+/// What a command buffer costs is the driver's business. Measured on Intel's (Iris Xe,
+/// Windows, 22 December 2026): 46 KiB of the process's memory for one that is allocated
+/// and 58 KiB once it has recorded anything, which resetting its pool does not give back,
+/// even asked to release; destroying the pool does. And a hard stop: with 4,096 pools of
+/// two recorded command buffers each alive, `vkBeginCommandBuffer` answers
+/// `VK_ERROR_OUT_OF_HOST_MEMORY` with gigabytes of memory free, and wgpu-core loses the
+/// device on that answer. The Atompunk Factory's tour reached it 15 to 100 s in.
+///
+/// Vulkan asks two things of a pool: one thread in it at a time, and no reset while the
+/// GPU may still run a command buffer of it. Nothing ties it to an encoder. So a command
+/// buffer takes a pool for as long as it is recorded ([`CommandPoolHold`]), the one last
+/// used first, and the same few pools record every encoder's command buffers one after
+/// another. A pool that has begun `RETIRE_AFTER` takes no more until all of them have come
+/// back; then it is reset, and its command buffers are used again.
+///
+/// The device then has the pools its frames in flight fill, a few tens, and the command
+/// buffers those frames record, where it had 16 or more for every encoder wgpu-core ever
+/// pooled. The same scheme, for the same reason, as the DirectX 12 backend's
+/// `AllocatorPool`.
+#[derive(Default)]
+struct CommandPools {
+    slots: Vec<Option<CommandPoolSlot>>,
+    /// Indices of `slots` that are empty.
+    free: Vec<u32>,
+    /// The pools that take another command buffer, the one last used on top.
+    ready: Vec<u32>,
+    /// The fewest ready since the window began: those nothing recorded in during it.
+    least_ready: usize,
+    window_began: Option<std::time::Instant>,
+    /// Pools made and destroyed so far, for `BRT_VK_STATS`.
+    made: u64,
+    destroyed: u64,
+}
+
+impl CommandPools {
+    /// Command buffers a pool begins before it waits for them to come back.
+    const RETIRE_AFTER: u32 = 64;
+    /// A pool is destroyed after this many resets, and the next command buffer that finds
+    /// none ready has a new one made: a pool keeps the memory of the most it ever
+    /// recorded, and this is how one that is always in use gives that back. A few tens of
+    /// pools reset every few frames: one is made every few seconds.
+    const RELEASE_AFTER_RESETS: u32 = 256;
+    /// Every window, half of the pools nothing recorded in during it are destroyed: this
+    /// is how a heavy stretch's memory comes back.
+    const WINDOW: core::time::Duration = core::time::Duration::from_secs(5);
+
+    /// A pool to record one command buffer in, if one is ready, and a command buffer of
+    /// it in the initial state, if it has one.
+    fn lease(&mut self) -> Option<(u32, vk::CommandPool, Option<vk::CommandBuffer>)> {
+        let index = self.ready.pop()?;
+        self.least_ready = self.least_ready.min(self.ready.len());
+        let slot = self.slots[index as usize].as_mut()?;
+        slot.ready = false;
+        slot.leased = true;
+        Some((index, slot.raw, slot.free.pop()))
+    }
+
+    /// Takes a new pool, leased to the caller.
+    fn insert(&mut self, raw: vk::CommandPool) -> u32 {
+        self.made += 1;
+        let slot = Some(CommandPoolSlot {
+            raw,
+            all: Vec::new(),
+            free: Vec::new(),
+            leased: true,
+            ready: false,
+            recorded: 0,
+            resets: 0,
+            outstanding: 0,
+        });
+        match self.free.pop() {
+            Some(index) => {
+                self.slots[index as usize] = slot;
+                index
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() as u32 - 1
+            }
+        }
+    }
+
+    /// Command buffers the holder of `index` has just allocated from it: all but the
+    /// first, which is the holder's, wait in the pool.
+    fn allocated(&mut self, index: u32, buffers: &[vk::CommandBuffer]) {
+        if let Some(slot) = self.slots[index as usize].as_mut() {
+            slot.all.extend_from_slice(buffers);
+            slot.free.extend(buffers.iter().skip(1).copied());
+        }
+    }
+
+    /// The recording in `index` has ended. `kept`: its command buffer goes on to the
+    /// queue, and comes back with [`Self::buffer_back`].
+    fn recorded(&mut self, device: &ash::Device, index: u32, kept: bool) -> Option<vk::CommandPool> {
+        if let Some(slot) = self.slots[index as usize].as_mut() {
+            slot.leased = false;
+            slot.recorded += 1;
+            slot.outstanding += kept as u32;
+        }
+        self.settle(device, index)
+    }
+
+    /// A command buffer of `index` has come back: the GPU is done with it.
+    fn buffer_back(&mut self, device: &ash::Device, index: u32) -> Option<vk::CommandPool> {
+        if let Some(slot) = self.slots[index as usize].as_mut() {
+            slot.outstanding = slot.outstanding.saturating_sub(1);
+        }
+        self.settle(device, index)
+    }
+
+    /// Resets a pool all of whose command buffers are back, and has it ready if it takes
+    /// another. A pool that will not reset, or has been reset `RELEASE_AFTER_RESETS`
+    /// times, is returned, for the caller to destroy.
+    fn settle(&mut self, device: &ash::Device, index: u32) -> Option<vk::CommandPool> {
+        let slot = self.slots[index as usize].as_mut()?;
+        if slot.leased {
+            return None;
+        }
+        if slot.outstanding == 0 && slot.recorded > 0 {
+            // None of its command buffers is pending, and nothing records in it.
+            let reset = unsafe {
+                device.reset_command_pool(slot.raw, vk::CommandPoolResetFlags::empty())
+            };
+            slot.resets += 1;
+            if reset.is_err() || slot.resets >= Self::RELEASE_AFTER_RESETS {
+                if slot.ready {
+                    self.ready.retain(|ready| *ready != index);
+                }
+                self.free.push(index);
+                self.destroyed += 1;
+                return self.slots[index as usize].take().map(|slot| slot.raw);
+            }
+            slot.recorded = 0;
+            slot.free.clear();
+            slot.free.extend_from_slice(&slot.all);
+        }
+        if !slot.ready && (slot.outstanding == 0 || slot.recorded < Self::RETIRE_AFTER) {
+            slot.ready = true;
+            self.ready.push(index);
+        }
+        None
+    }
+
+    /// Once a window: half of the pools nothing recorded in during it, for the caller to
+    /// destroy.
+    /// Command buffers held at which [`Self::trim`] warns: half of the fewest a driver was
+    /// seen to refuse past.
+    const MANY_BUFFERS: usize = 4096;
+
+    fn trim(&mut self, now: std::time::Instant) -> Vec<vk::CommandPool> {
+        let surplus = match self.window_began {
+            Some(began) if now.duration_since(began) < Self::WINDOW => return Vec::new(),
+            Some(_) => self.least_ready / 2,
+            None => 0,
+        };
+        self.window_began = Some(now);
+        let alive = self.slots.iter().flatten();
+        let (pools, buffers) = (alive.clone().count(), alive.map(|slot| slot.all.len()).sum::<usize>());
+        if std::env::var_os("BRT_VK_STATS").is_some() {
+            log::warn!(
+                "BRT_VK_STATS: command pools {} ({} made, {} destroyed), command buffers {}, {} ready and unused in the window",
+                pools,
+                self.made,
+                self.destroyed,
+                buffers,
+                self.least_ready,
+            );
+        }
+        // Said before a driver says it by refusing: Intel's starts no command buffer past
+        // 8,192 recorded ones (Iris Xe, driver 101.7095), and wgpu-core loses the device on
+        // that answer.
+        if buffers > Self::MANY_BUFFERS {
+            log::warn!(
+                "{buffers} command buffers are held in {pools} command pools: more than half of what one \
+                 driver was seen to allow (8,192 recorded at once). Fewer passes or views in a frame is the way down"
+            );
+        }
+        // The ones nothing recorded in are at the bottom: the last used is taken first.
+        let mut released = Vec::new();
+        let mut kept = Vec::new();
+        for index in self.ready.drain(..surplus.min(self.ready.len())) {
+            match self.slots[index as usize].take() {
+                Some(slot) if slot.outstanding == 0 => {
+                    self.free.push(index);
+                    released.push(slot.raw);
+                }
+                slot => {
+                    self.slots[index as usize] = slot;
+                    kept.push(index);
+                }
+            }
+        }
+        self.destroyed += released.len() as u64;
+        self.ready.splice(0..0, kept);
+        self.least_ready = self.ready.len();
+        released
+    }
+}
+
+/// bevy-render-targets patch: a command buffer's hold on the pool it is, or was, recorded
+/// in (see [`CommandPools`]). Dropped when the command buffer comes back, or with a
+/// recording that was given up.
+struct CommandPoolHold {
+    device: Arc<DeviceShared>,
+    index: u32,
+    /// The command buffer is still being recorded.
+    recording: bool,
+}
+
+impl CommandPoolHold {
+    /// The command buffer has ended and goes on to the queue.
+    fn recorded(&mut self) {
+        self.recording = false;
+        self.device.end_recording(self.index, true);
+    }
+}
+
+impl Drop for CommandPoolHold {
+    fn drop(&mut self) {
+        if self.recording {
+            self.device.end_recording(self.index, false);
+        } else {
+            let unusable = self
+                .device
+                .command_pools
+                .lock()
+                .buffer_back(&self.device.raw, self.index);
+            if let Some(pool) = unusable {
+                unsafe { self.device.raw.destroy_command_pool(pool, None) };
+            }
+        }
+    }
+}
+
+impl fmt::Debug for CommandPoolHold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandPoolHold")
+            .field("index", &self.index)
+            .field("recording", &self.recording)
+            .finish()
+    }
+}
+
+impl DeviceShared {
+    /// bevy-render-targets patch: a command buffer in the initial state, and the hold on
+    /// the pool it is recorded in (see [`CommandPools`]).
+    fn lease_command_buffer(
+        self: &Arc<Self>,
+    ) -> Result<(CommandPoolHold, vk::CommandBuffer), crate::DeviceError> {
+        let pooled = self.command_pools.lock().lease();
+        let (index, pool, buffer) = match pooled {
+            Some(pooled) => pooled,
+            None => {
+                let vk_info = vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(self.family_index)
+                    .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+                let raw = unsafe { self.raw.create_command_pool(&vk_info, None) }
+                    .map_err(map_host_device_oom_err)?;
+                (self.command_pools.lock().insert(raw), raw, None)
+            }
+        };
+        // From here the pool is this recording's, and goes back when the hold is dropped.
+        let hold = CommandPoolHold {
+            device: Arc::clone(self),
+            index,
+            recording: true,
+        };
+        let buffer = match buffer {
+            Some(buffer) => buffer,
+            None => {
+                let vk_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(command::ALLOCATION_GRANULARITY);
+                let buffers = unsafe { self.raw.allocate_command_buffers(&vk_info) }
+                    .map_err(map_host_device_oom_err)?;
+                self.command_pools.lock().allocated(index, &buffers);
+                buffers[0]
+            }
+        };
+        Ok((hold, buffer))
+    }
+
+    fn end_recording(&self, index: u32, kept: bool) {
+        let released = {
+            let mut pools = self.command_pools.lock();
+            let unusable = pools.recorded(&self.raw, index, kept);
+            let mut released = pools.trim(std::time::Instant::now());
+            released.extend(unusable);
+            released
+        };
+        for pool in released {
+            unsafe { self.raw.destroy_command_pool(pool, None) };
+        }
+    }
+}
+
 // Any state in this struct that may be dirty after an abandoned encoding must
 // be reset for reused encoders in `begin_encoding`.
 pub struct CommandEncoder {
-    raw: vk::CommandPool,
     device: Arc<DeviceShared>,
 
     /// The current command buffer, if `self` is in the ["recording"]
@@ -1062,16 +1607,6 @@ pub struct CommandEncoder {
     /// Allocation recycling pool for this encoder.
     temp: Temp,
 
-    /// A pool of available command buffers.
-    ///
-    /// These are all in the Vulkan "initial" state.
-    free: Vec<vk::CommandBuffer>,
-
-    /// A pool of discarded command buffers.
-    ///
-    /// These could be in any Vulkan state except "pending".
-    discarded: Vec<vk::CommandBuffer>,
-
     /// If this is true, the active renderpass enabled a debug span,
     /// and needs to be disabled on renderpass close.
     rpass_debug_marker_active: bool,
@@ -1086,32 +1621,25 @@ pub struct CommandEncoder {
     counters: Arc<wgt::HalCounters>,
 
     current_pipeline_is_multiview: bool,
+
+    /// bevy-render-targets patch: the hold on the pool `active` is recorded in (see
+    /// `CommandPools`).
+    lease: Option<CommandPoolHold>,
 }
 
 impl Drop for CommandEncoder {
     fn drop(&mut self) {
-        // SAFETY:
-        //
-        // VUID-vkDestroyCommandPool-commandPool-00041: wgpu_hal requires that a
-        // `CommandBuffer` must live until its execution is complete, and that a
-        // `CommandBuffer` must not outlive the `CommandEncoder` that built it.
-        // Thus, we know that none of our `CommandBuffers` are in the "pending"
-        // state.
-        //
-        // The other VUIDs are pretty obvious.
-        unsafe {
-            // `vkDestroyCommandPool` also frees any command buffers allocated
-            // from that pool, so there's no need to explicitly call
-            // `vkFreeCommandBuffers` on `cmd_encoder`'s `free` and `discarded`
-            // fields.
-            self.device.raw.destroy_command_pool(self.raw, None);
-        }
+        // bevy-render-targets patch: the encoder has no command pool of its own. A recording
+        // it was in the middle of gives its pool back with `lease`.
+        self.lease = None;
 
         for (_, fb) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(fb, None) };
         }
 
         for (_, view) in self.temp_texture_views.drain() {
+            // bevy-render-targets patch: with the framebuffers the device keeps for it.
+            self.device.evict_framebuffers(view.identity);
             unsafe { self.device.raw.destroy_image_view(view.raw, None) };
         }
 
@@ -1131,7 +1659,7 @@ impl CommandEncoder {
 impl fmt::Debug for CommandEncoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommandEncoder")
-            .field("raw", &self.raw)
+            .field("active", &self.active)
             .finish()
     }
 }
@@ -1139,6 +1667,9 @@ impl fmt::Debug for CommandEncoder {
 #[derive(Debug)]
 pub struct CommandBuffer {
     raw: vk::CommandBuffer,
+    /// bevy-render-targets patch: gives the pool it was recorded in back when dropped.
+    #[allow(dead_code, reason = "held for its drop")]
+    hold: CommandPoolHold,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}
@@ -1670,12 +2201,18 @@ fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
     #[cfg(feature = "internal_error_panic")]
     panic!("Unexpected Vulkan error: {_err:?}");
 
+    // bevy-render-targets patch: upstream loses the device here without a
+    // word of which result the driver gave. It is named, once a result.
+    log::error!("Vulkan gave a result wgpu-hal does not expect: {_err:?} ({})", _err.as_raw());
+
     #[allow(unreachable_code)]
     crate::DeviceError::Unexpected
 }
 
 /// Returns [`crate::DeviceError::OutOfMemory`].
 fn get_oom_err(_err: vk::Result) -> crate::DeviceError {
+    // bevy-render-targets patch: which call, and which of the two memories.
+    crate::note_out_of_memory(&_err);
     crate::DeviceError::OutOfMemory
 }
 

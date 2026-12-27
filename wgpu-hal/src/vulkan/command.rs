@@ -4,7 +4,7 @@ use ash::vk;
 use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
-const ALLOCATION_GRANULARITY: u32 = 16;
+pub(super) const ALLOCATION_GRANULARITY: u32 = 16;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 impl super::Texture {
@@ -56,24 +56,16 @@ impl super::CommandEncoder {
         &mut self,
         key: super::FramebufferKey,
     ) -> Result<vk::Framebuffer, crate::DeviceError> {
+        // bevy-render-targets patch: the device keeps it, for as long as its
+        // attachments' views live (see `FramebufferCache`).
+        if !super::FRAMEBUFFERS_PER_ENCODER.load(core::sync::atomic::Ordering::Relaxed) {
+            return Ok(self.device.make_framebuffer(key));
+        }
+        // wgpu's own: the encoder keeps it, until its next reset.
         Ok(match self.framebuffers.entry(key) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
-                let super::FramebufferKey {
-                    raw_pass,
-                    ref attachment_views,
-                    attachment_identities: _,
-                    extent,
-                } = *e.key();
-
-                let vk_info = vk::FramebufferCreateInfo::default()
-                    .render_pass(raw_pass)
-                    .width(extent.width)
-                    .height(extent.height)
-                    .layers(extent.depth_or_array_layers)
-                    .attachments(attachment_views);
-
-                let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None).unwrap() };
+                let raw = self.device.create_framebuffer(e.key());
                 *e.insert(raw)
             }
         })
@@ -120,19 +112,14 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
-        if self.free.is_empty() {
-            let vk_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.raw)
-                .command_buffer_count(ALLOCATION_GRANULARITY);
-            let cmd_buf_vec = unsafe {
-                self.device
-                    .raw
-                    .allocate_command_buffers(&vk_info)
-                    .map_err(super::map_host_device_oom_err)?
-            };
-            self.free.extend(cmd_buf_vec);
+        // bevy-render-targets patch: a loss on purpose (`BRT_TEST_DEVICE_LOSS`).
+        if crate::test_device_loss() {
+            return Err(crate::DeviceError::Lost);
         }
-        let raw = self.free.pop().unwrap();
+        // bevy-render-targets patch: the command buffer comes from one of the device's
+        // pools, held for as long as it is recorded (see `CommandPools`).
+        let (hold, raw) = self.device.lease_command_buffer()?;
+        self.lease = Some(hold);
 
         // Set the name unconditionally, since there might be a
         // previous name assigned to this.
@@ -144,8 +131,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
         let vk_info = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        unsafe { self.device.raw.begin_command_buffer(raw, &vk_info) }
-            .map_err(super::map_host_device_oom_err)?;
+        if let Err(err) = unsafe { self.device.raw.begin_command_buffer(raw, &vk_info) } {
+            // The pool has it back at its next reset.
+            self.lease = None;
+            return Err(super::map_host_device_oom_err(err));
+        }
         self.active = raw;
 
         Ok(())
@@ -154,13 +144,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
         let raw = self.active;
         self.active = vk::CommandBuffer::null();
-        unsafe { self.device.raw.end_command_buffer(raw) }.map_err(map_err)?;
+        let ended = unsafe { self.device.raw.end_command_buffer(raw) };
+        // A command buffer that did not end gives its pool up here.
+        let hold = self.lease.take();
+        ended.map_err(map_err)?;
         fn map_err(err: vk::Result) -> crate::DeviceError {
             // We don't use VK_KHR_video_encode_queue
             // VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR
             super::map_host_device_oom_err(err)
         }
-        Ok(super::CommandBuffer { raw })
+        let mut hold = hold.ok_or(crate::DeviceError::Unexpected)?;
+        hold.recorded();
+        Ok(super::CommandBuffer { raw, hold })
     }
 
     unsafe fn discard_encoding(&mut self) {
@@ -169,8 +164,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // buffers to the discard pile.
         assert_ne!(self.active, vk::CommandBuffer::null());
 
-        self.discarded.push(self.active);
+        // bevy-render-targets patch: its pool has it back at its next reset.
         self.active = vk::CommandBuffer::null();
+        self.lease = None;
     }
 
     unsafe fn reset_all<I>(&mut self, cmd_bufs: I)
@@ -178,18 +174,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         I: Iterator<Item = super::CommandBuffer>,
     {
         self.temp.clear();
-        self.free
-            .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
-        self.free.append(&mut self.discarded);
+        // bevy-render-targets patch: each command buffer lets go of the pool it came from,
+        // and a pool all of whose command buffers are back is reset (see `CommandPools`).
+        drop(cmd_bufs.collect::<alloc::vec::Vec<_>>());
         // Delete framebuffers from the framebuffer cache
+        // (bevy-render-targets patch: those the encoder kept, under
+        // `FRAMEBUFFERS_PER_ENCODER`; the device's stay.)
         for (_, framebuffer) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
         }
-        let _ = unsafe {
-            self.device
-                .raw
-                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
-        };
     }
 
     unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)

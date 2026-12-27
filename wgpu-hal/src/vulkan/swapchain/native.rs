@@ -247,6 +247,17 @@ impl Surface for NativeSurface {
                     vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
                         crate::SurfaceError::Other("Native window is in use")
                     }
+                    // bevy-render-targets patch: a driver that will not make
+                    // a swapchain for the window as it is now, and says no
+                    // more than "unknown" (AMD's does for a window made
+                    // exclusive fullscreen before it had a swapchain), has
+                    // not lost the device, which is what upstream makes of
+                    // it. The surface has no swapchain and can be configured
+                    // again.
+                    vk::Result::ERROR_UNKNOWN => {
+                        log::warn!("vkCreateSwapchainKHR gave ERROR_UNKNOWN: the surface has no swapchain");
+                        crate::SurfaceError::Lost
+                    }
                     // We don't use VK_EXT_image_compression_control
                     // VK_ERROR_COMPRESSION_EXHAUSTED_EXT
                     other => map_host_device_oom_and_lost_err(other).into(),
@@ -261,7 +272,19 @@ impl Surface for NativeSurface {
         // avoid bad frame pacing when the Vulkan driver is using a DXGI swapchain. See
         // https://github.com/gfx-rs/wgpu/issues/8310 and
         // https://github.com/gfx-rs/wgpu/issues/8354 for more details.
-        let fence = if cfg!(target_os = "windows") {
+        //
+        // bevy-render-targets patch: and it is made only where frames are
+        // shown in step with the display (the idea of gfx-rs/wgpu#10714; see
+        // `ACQUIRE_FENCE_IN_EVERY_PRESENT_MODE`).
+        let shown_in_step = matches!(
+            config.present_mode,
+            wgt::PresentMode::Fifo | wgt::PresentMode::FifoRelaxed
+        ) || crate::vulkan::ACQUIRE_FENCE_IN_EVERY_PRESENT_MODE
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let fence = if cfg!(target_os = "windows")
+            && acquire_wait() != AcquireWait::Never
+            && shown_in_step
+        {
             let raw = unsafe {
                 device
                     .shared
@@ -294,6 +317,7 @@ impl Surface for NativeSurface {
             device: Arc::clone(&device.shared),
             images,
             fence,
+            fence_pending: false,
             config: config.clone(),
             acquire_semaphores,
             next_acquire_index: 0,
@@ -319,6 +343,9 @@ pub(crate) struct NativeSwapchain {
     images: Vec<vk::Image>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
+    /// Whether `fence` was handed to an acquire and not waited for since
+    /// ([`AcquireWait::Late`]).
+    fence_pending: bool,
     config: crate::SurfaceConfiguration,
 
     /// Semaphores used between image acquisition and the first submission
@@ -375,6 +402,46 @@ impl Drop for NativeSwapchain {
     }
 }
 
+// bevy-render-targets patch: when the acquired image is waited for
+// (patches/README.md, "Vulkan acquire wait on Windows").
+/// When the processor waits for the image an acquire asked for (Windows).
+///
+/// wgpu waits at once: `vkAcquireNextImageKHR` returns before the image is
+/// free where the driver presents through DXGI, and without the wait frames
+/// are made faster than they are shown (gfx-rs/wgpu#8310, #8354). But the
+/// image is free only when the frame before has been drawn, so with that wait
+/// nothing of the next frame is recorded while the GPU draws: a frame takes
+/// the GPU's time and the render thread's, one after the other, and the GPU
+/// stands idle for the second (Beach House on an RX 6850M XT, 23 December
+/// 2026: 67% busy, raster slower than ray tracing, whose frame has less to
+/// record).
+///
+/// `Late`, the default here, waits for it when the next frame begins: the
+/// processor is one frame ahead at most, as it is on DX12 with a frame
+/// latency of two. `BRT_VK_ACQUIRE=now|late|never` names another.
+///
+/// The tour of Beach House, Vulkan, 1600x900, at once against late: RX 6850M
+/// XT raster 73.1 to 116.7 FPS (1% low 34.9 to 62.2), Solari 82.0 to 110.9;
+/// RTX 3050 Ti 41-45 FPS and Iris Xe 12.6 FPS either way (both GPU-bound).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AcquireWait {
+    /// At the acquire: wgpu's own.
+    Now,
+    /// When the next frame begins: this workspace's.
+    Late,
+    /// Not at all: no fence, as off Windows.
+    Never,
+}
+
+fn acquire_wait() -> AcquireWait {
+    static CHOSEN: std::sync::OnceLock<AcquireWait> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| match std::env::var("BRT_VK_ACQUIRE").as_deref() {
+        Ok("now") => AcquireWait::Now,
+        Ok("never") => AcquireWait::Never,
+        _ => AcquireWait::Late,
+    })
+}
+
 impl Swapchain for NativeSwapchain {
     unsafe fn release_resources(&mut self, device: &crate::vulkan::Device) {
         profiling::scope!("Swapchain::release_resources");
@@ -392,23 +459,35 @@ impl Swapchain for NativeSwapchain {
         };
 
         if let Some(fence) = self.fence {
+            if self.fence_pending {
+                // An acquire still holds it: it is signalled once the image is
+                // handed over, which the idle device above has seen to.
+                let _ = unsafe { device.shared.raw.wait_for_fences(&[fence], true, 1_000_000_000) };
+                self.fence_pending = false;
+            }
             unsafe { device.shared.raw.destroy_fence(fence, None) }
         }
 
         // We cannot take this by value, as the function returns `self`.
+        // bevy-render-targets patch: upstream panics here when a surface texture still holds a semaphore.
+        // That happens after a device loss: wgpu-core keeps the acquired texture, because
+        // neither presenting nor discarding it gets past its device check, and then drops the
+        // surface with it. The semaphores it holds are left to go with the lost device.
         for semaphore in self.acquire_semaphores.drain(..) {
-            let arc_removed = Arc::into_inner(semaphore).expect(
-                "Trying to destroy a SwapchainAcquireSemaphore that is still in use by a SurfaceTexture",
-            );
+            let Some(arc_removed) = Arc::into_inner(semaphore) else {
+                log::warn!("A SwapchainAcquireSemaphore is still in use by a SurfaceTexture; not destroyed");
+                continue;
+            };
             let mutex_removed = arc_removed.into_inner();
 
             unsafe { mutex_removed.destroy(&device.shared.raw) };
         }
 
         for semaphore in self.present_semaphores.drain(..) {
-            let arc_removed = Arc::into_inner(semaphore).expect(
-                "Trying to destroy a SwapchainPresentSemaphores that is still in use by a SurfaceTexture",
-            );
+            let Some(arc_removed) = Arc::into_inner(semaphore) else {
+                log::warn!("A SwapchainPresentSemaphores is still in use by a SurfaceTexture; not destroyed");
+                continue;
+            };
             let mutex_removed = arc_removed.into_inner();
 
             unsafe { mutex_removed.destroy(&device.shared.raw) };
@@ -467,6 +546,22 @@ impl Swapchain for NativeSwapchain {
         }
 
         let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
+        // Waiting late: the image of the frame before is waited for here, at
+        // the start of this frame, and this frame's own when the next begins.
+        if let (Some(fence), true) = (self.fence, self.fence_pending) {
+            profiling::scope!("wait for the image acquired a frame ago");
+            unsafe {
+                self.device
+                    .raw
+                    .wait_for_fences(&[fence], true, timeout_ns)
+                    .map_err(map_host_device_oom_and_lost_err)?;
+                self.device
+                    .raw
+                    .reset_fences(&[fence])
+                    .map_err(map_host_device_oom_and_lost_err)?;
+            }
+            self.fence_pending = false;
+        }
 
         // will block if no image is available
         let (index, suboptimal) = match unsafe {
@@ -498,7 +593,9 @@ impl Swapchain for NativeSwapchain {
             }
         };
 
-        if let Some(fence) = self.fence {
+        if acquire_wait() == AcquireWait::Late {
+            self.fence_pending = self.fence.is_some();
+        } else if let Some(fence) = self.fence {
             unsafe {
                 // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
                 self.device

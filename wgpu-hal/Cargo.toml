@@ -363,3 +363,11 @@ winit.workspace = true # for "halmark" example
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "visionos", target_env = "ohos")))'.dev-dependencies]
 glutin-winit = { workspace = true, features = ["egl", "wgl", "wayland", "x11"] }
 glutin = { workspace = true, features = ["egl", "wgl", "wayland", "x11"] }
+
+# Mythics: marks this crate as the changed one, so that a build can say which
+# crates it is made of, and is the one place it and the engine both see. The
+# crate is the engine's (engine/crates/mythics_patches in the project folder,
+# beside which this repository is checked out as third_party/wgpu).
+[dependencies.mythics_patches]
+path = "../../../engine/crates/mythics_patches"
+features = ["wgpu-hal"]

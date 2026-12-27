@@ -153,6 +153,16 @@ impl PhysicalDeviceFeatures {
         self.core
     }
 
+    /// bevy-render-targets patch: the Vulkan 1.0 features, to switch more on.
+    ///
+    /// `CreateDeviceCallbackArgs::device_features` says a callback may enable
+    /// features, but `core` was private and `add_to_device_create` overwrites
+    /// `pEnabledFeatures`, so a callback had no way to. Intel XeSS needs
+    /// `shaderStorageImageWriteWithoutFormat`, which wgpu never enables.
+    pub fn core_mut(&mut self) -> &mut vk::PhysicalDeviceFeatures {
+        &mut self.core
+    }
+
     /// Add the members of `self` into `info.enabled_features` and its `p_next` chain.
     pub fn add_to_device_create<'a>(
         &'a mut self,
@@ -2927,6 +2937,8 @@ impl super::Adapter {
             features,
             workarounds: self.workarounds,
             render_passes: Mutex::new(Default::default()),
+            framebuffers: Mutex::new(Default::default()),
+            command_pools: Mutex::new(Default::default()),
             sampler_cache: Mutex::new(super::sampler::SamplerCache::new(
                 self.private_caps.maximum_samplers,
             )),
@@ -2979,6 +2991,7 @@ impl super::Adapter {
             #[cfg(feature = "renderdoc")]
             render_doc: Default::default(),
             counters: Default::default(),
+            staging_pool: Default::default(),
         };
 
         Ok(crate::OpenDevice { device, queue })

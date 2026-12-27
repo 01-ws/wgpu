@@ -1,4 +1,5 @@
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
+use std::time::{Duration, Instant};
 
 use gpu_allocator::{d3d12::AllocationCreateDesc, MemoryLocation};
 use parking_lot::Mutex;
@@ -30,12 +31,252 @@ enum AllocationInner {
     /// This is only used for Intel Xe drivers, which have a bug that
     /// prevents suballocation from working correctly.
     Committed { size: u64 },
+    /// bevy-render-targets patch: a committed upload buffer that goes back to the
+    /// [`UploadPool`] when it is freed. `size` is the size of its pool class.
+    Pooled { size: u64 },
+}
+
+/// bevy-render-targets patch: committed upload buffers kept for reuse.
+///
+/// Without suballocation (Intel Iris Xe) every buffer is a committed resource,
+/// and creating or releasing one costs the driver close to 0.1 ms. wgpu-core
+/// makes one staging buffer for every `Queue::write_buffer` and
+/// `Queue::write_texture` and destroys it when its submission has finished:
+/// about 500 a frame in a Bevy scene, which was most of the frame time.
+///
+/// Only buffers created with [`crate::MemoryFlags::TRANSIENT`] come here.
+/// wgpu-core sets that flag on its staging buffers and nothing else, writes
+/// all of a staging buffer before it is used, and frees it only after the GPU
+/// has finished with it, so one can be handed out again as it is.
+#[derive(Default)]
+struct UploadPool {
+    /// Idle buffers of each size class with the time they came back, oldest
+    /// first.
+    classes: [Vec<(Direct3D12::ID3D12Resource, Instant)>; UploadPool::CLASSES],
+    last_trim: Option<Instant>,
+}
+
+impl UploadPool {
+    /// The smallest class. A committed buffer takes at least this much memory.
+    const MIN_SHIFT: u32 = 16;
+    /// The largest class (16 MiB). Larger buffers are not kept.
+    const MAX_SHIFT: u32 = 24;
+    const CLASSES: usize = (Self::MAX_SHIFT - Self::MIN_SHIFT + 1) as usize;
+    /// How much idle memory one class may hold.
+    const CLASS_BYTES: u64 = 64 << 20;
+    /// An idle buffer nobody has asked for in this long is released.
+    const MAX_IDLE: Duration = Duration::from_secs(5);
+    const TRIM_INTERVAL: Duration = Duration::from_millis(500);
+    /// Buffers released from one class in one trim, to spread the cost.
+    const TRIM_BATCH: usize = 64;
+
+    /// The class size for a buffer of `size` bytes, if such buffers are pooled.
+    fn class_size(size: u64) -> Option<u64> {
+        let class = size.max(1 << Self::MIN_SHIFT).checked_next_power_of_two()?;
+        (class <= 1 << Self::MAX_SHIFT).then_some(class)
+    }
+
+    fn index(class_size: u64) -> usize {
+        (class_size.trailing_zeros() - Self::MIN_SHIFT) as usize
+    }
+
+    fn take(&mut self, class_size: u64) -> Option<Direct3D12::ID3D12Resource> {
+        let (resource, _) = self.classes[Self::index(class_size)].pop()?;
+        Some(resource)
+    }
+
+    /// Keeps `resource` for reuse. Buffers that are not kept are returned so
+    /// the caller can release them without holding the pool's lock.
+    fn put(
+        &mut self,
+        resource: Direct3D12::ID3D12Resource,
+        class_size: u64,
+    ) -> Vec<Direct3D12::ID3D12Resource> {
+        let now = Instant::now();
+        let mut released = Vec::new();
+
+        let class = &mut self.classes[Self::index(class_size)];
+        if (class.len() as u64) < (Self::CLASS_BYTES / class_size).max(4) {
+            class.push((resource, now));
+        } else {
+            released.push(resource);
+        }
+
+        if self
+            .last_trim
+            .is_none_or(|last| now.duration_since(last) >= Self::TRIM_INTERVAL)
+        {
+            self.last_trim = Some(now);
+            for class in &mut self.classes {
+                let stale = class
+                    .partition_point(|&(_, idle_since)| {
+                        now.duration_since(idle_since) > Self::MAX_IDLE
+                    })
+                    .min(Self::TRIM_BATCH);
+                released.extend(class.drain(..stale).map(|(resource, _)| resource));
+            }
+        }
+
+        released
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct Allocation {
     inner: AllocationInner,
     ty: AllocationType,
+    /// bevy-render-targets patch: memory the CPU reaches (an upload or read-back buffer),
+    /// for [`live`]'s count.
+    host: bool,
+    /// bevy-render-targets patch: the label a GPU buffer was made with, kept only while
+    /// `BRT_DX12_STATS` is set, for [`live`]'s tally of the buffers alive by label.
+    label: Option<std::boxed::Box<str>>,
+}
+
+/// bevy-render-targets patch: what this backend holds, logged every few seconds when
+/// `BRT_DX12_STATS` is set: buffers the CPU reaches and those it does not, textures, how many
+/// have memory of their own, what the allocator reserved for what it placed, the command
+/// allocators and lists made so far, and what Windows counts for the process on the GPU
+/// (local) and in system memory (non-local).
+pub(crate) mod live {
+    use core::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+
+    pub(crate) static HOST_BUFFERS: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static HOST_BYTES: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static HOST_MADE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static DEVICE_BUFFERS: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static DEVICE_BYTES: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static TEXTURES: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static TEXTURE_BYTES: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static OWN_MEMORY: AtomicI64 = AtomicI64::new(0);
+    pub(crate) static ALLOCATORS_MADE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LISTS_MADE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static ALLOCATORS_RELEASED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LISTS_RELEASED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static SUBMITS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LISTS_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+    static LOGGED_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) static T_LIST_RESET: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static T_LIST_CREATE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static T_NAME: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static T_CLOSE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static T_ALLOCATOR_RESET: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static T_EXECUTE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static T_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+    /// Adds the time it lives to a counter, in nanoseconds.
+    pub(crate) struct Timed(Option<(&'static AtomicU64, std::time::Instant)>);
+
+    impl Timed {
+        pub(crate) fn start(into: &'static AtomicU64) -> Self {
+            Self(on().then(|| (into, std::time::Instant::now())))
+        }
+    }
+
+    impl Drop for Timed {
+        fn drop(&mut self) {
+            if let Some((into, since)) = self.0.take() {
+                into.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+            }
+        }
+    }
+
+    /// The timers since the last call, in milliseconds.
+    pub(super) fn take_timers() -> std::string::String {
+        [
+            ("list reset", &T_LIST_RESET),
+            ("list create", &T_LIST_CREATE),
+            ("list name", &T_NAME),
+            ("list close", &T_CLOSE),
+            ("allocator reset", &T_ALLOCATOR_RESET),
+            ("execute", &T_EXECUTE),
+            ("present", &T_PRESENT),
+        ]
+        .iter()
+        .map(|(name, timer)| std::format!("{name} {} ms", timer.swap(0, Relaxed) / 1_000_000))
+        .collect::<std::vec::Vec<_>>()
+        .join(", ")
+    }
+
+    pub(crate) fn allocators_released(count: u64) {
+        ALLOCATORS_RELEASED.fetch_add(count, Relaxed);
+    }
+
+    pub(crate) fn lists_released(count: u64) {
+        LISTS_RELEASED.fetch_add(count, Relaxed);
+    }
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("BRT_DX12_STATS").is_some())
+    }
+
+    pub(super) fn count(allocation: &super::Allocation, by: i64) {
+        let size = allocation.size() as i64 * by;
+        let (count, bytes) = match (&allocation.ty, allocation.host) {
+            (super::AllocationType::Buffer, true) => (&HOST_BUFFERS, &HOST_BYTES),
+            (super::AllocationType::Buffer, false) => (&DEVICE_BUFFERS, &DEVICE_BYTES),
+            _ => (&TEXTURES, &TEXTURE_BYTES),
+        };
+        count.fetch_add(by, Relaxed);
+        bytes.fetch_add(size, Relaxed);
+        if allocation.host && by > 0 {
+            HOST_MADE.fetch_add(1, Relaxed);
+        }
+        if matches!(allocation.inner, super::AllocationInner::Committed { .. }) {
+            OWN_MEMORY.fetch_add(by, Relaxed);
+        }
+        if let Some(label) = &allocation.label {
+            let mut labelled = LABELLED.lock();
+            let entry = labelled.get_or_insert_with(Default::default).entry(std::string::String::from(&**label)).or_default();
+            entry.0 += by;
+            entry.1 += size;
+        }
+    }
+
+    /// The GPU buffers alive by the label they were made with: how many, and their bytes.
+    static LABELLED: parking_lot::Mutex<Option<std::collections::HashMap<std::string::String, (i64, i64)>>> =
+        parking_lot::Mutex::new(None);
+
+    /// The labels with the most buffers alive, most first.
+    pub(super) fn labelled() -> std::string::String {
+        let mut labelled: std::vec::Vec<_> =
+            LABELLED.lock().as_ref().map(|all| all.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default();
+        labelled.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        labelled.truncate(24);
+        labelled
+            .iter()
+            .map(|(name, (count, bytes))| std::format!("{name}: {count} in {} MiB", bytes >> 20))
+            .collect::<std::vec::Vec<_>>()
+            .join(", ")
+    }
+
+    static NAMED: parking_lot::Mutex<Option<std::collections::HashMap<std::string::String, u32>>> =
+        parking_lot::Mutex::new(None);
+
+    /// Counts one list or pass by its label.
+    pub(crate) fn named(kind: &str, label: Option<&str>) {
+        let name = std::format!("{kind} {}", label.unwrap_or("-"));
+        *NAMED.lock().get_or_insert_with(Default::default).entry(name).or_default() += 1;
+    }
+
+    /// The labels counted since the last call, most first.
+    pub(super) fn take_named() -> std::string::String {
+        let mut named: std::vec::Vec<_> =
+            NAMED.lock().take().unwrap_or_default().into_iter().collect();
+        named.sort_by(|a, b| b.1.cmp(&a.1));
+        named.truncate(16);
+        named.iter().map(|(name, count)| std::format!("{name}: {count}")).collect::<std::vec::Vec<_>>().join(", ")
+    }
+
+    /// True every five seconds, for one caller.
+    pub(super) fn due() -> bool {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let last = LOGGED_AT_MS.load(Relaxed);
+        now >= last + 5000 && LOGGED_AT_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+    }
 }
 
 impl Allocation {
@@ -43,6 +284,8 @@ impl Allocation {
         Self {
             inner: AllocationInner::Placed { inner },
             ty,
+            host: false,
+            label: None,
         }
     }
 
@@ -50,13 +293,15 @@ impl Allocation {
         Self {
             inner: AllocationInner::Committed { size },
             ty,
+            host: false,
+            label: None,
         }
     }
 
     pub fn size(&self) -> u64 {
         match self.inner {
             AllocationInner::Placed { ref inner } => inner.size(),
-            AllocationInner::Committed { size } => size,
+            AllocationInner::Committed { size } | AllocationInner::Pooled { size } => size,
         }
     }
 }
@@ -64,6 +309,8 @@ impl Allocation {
 #[derive(Clone)]
 pub(crate) struct Allocator {
     inner: Arc<Mutex<gpu_allocator::d3d12::Allocator>>,
+    /// bevy-render-targets patch: see [`UploadPool`].
+    upload_pool: Arc<Mutex<UploadPool>>,
     device_memblock_size: u64,
     host_memblock_size: u64,
     pub memory_budget_thresholds: wgt::MemoryBudgetThresholds,
@@ -91,6 +338,7 @@ impl Allocator {
 
         Ok(Self {
             inner: Arc::new(Mutex::new(allocator)),
+            upload_pool: Arc::default(),
             device_memblock_size,
             host_memblock_size,
             memory_budget_thresholds,
@@ -179,14 +427,49 @@ impl<'a> DeviceAllocationContext<'a> {
             (false, false) => MemoryLocation::GpuOnly,
         };
 
-        let raw_desc = conv::map_buffer_descriptor(desc);
+        let mut raw_desc = conv::map_buffer_descriptor(desc);
+
+        // bevy-render-targets patch: without suballocation, wgpu-core's staging buffers are
+        // reused instead of created and destroyed every frame (`UploadPool`).
+        let pool_class = (!self.shared.private_caps.suballocation_supported
+            && location == MemoryLocation::CpuToGpu
+            && desc.memory_flags.contains(crate::MemoryFlags::TRANSIENT))
+        .then(|| UploadPool::class_size(raw_desc.Width))
+        .flatten();
+        if let Some(class_size) = pool_class {
+            let allocation = Allocation {
+                inner: AllocationInner::Pooled { size: class_size },
+                ty: AllocationType::Buffer,
+                host: true,
+                label: None,
+            };
+            let pooled = self.mem_allocator.upload_pool.lock().take(class_size);
+            if let Some(resource) = pooled {
+                self.counters.buffer_memory.add(allocation.size() as isize);
+                return Ok((resource, allocation));
+            }
+            raw_desc.Width = class_size;
+        }
+
         let allocation_info =
             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
 
-        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
+        let (resource, mut allocation) = if self.shared.private_caps.suballocation_supported {
             self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
         } else {
-            self.create_committed_buffer(raw_desc, location)?
+            let (resource, allocation) = self.create_committed_buffer(raw_desc, location)?;
+            match pool_class {
+                Some(class_size) => (
+                    resource,
+                    Allocation {
+                        inner: AllocationInner::Pooled { size: class_size },
+                        ty: AllocationType::Buffer,
+                        host: true,
+                        label: None,
+                    },
+                ),
+                None => (resource, allocation),
+            }
         };
 
         if let Some(label) = desc.label {
@@ -194,8 +477,58 @@ impl<'a> DeviceAllocationContext<'a> {
         }
 
         self.counters.buffer_memory.add(allocation.size() as isize);
+        allocation.host = location != MemoryLocation::GpuOnly;
+        if live::on() {
+            if !allocation.host {
+                allocation.label = Some(desc.label.unwrap_or("-").into());
+            }
+            live::count(&allocation, 1);
+            self.log_live();
+        }
 
         Ok((resource, allocation))
+    }
+
+    /// bevy-render-targets patch: [`live`]'s line.
+    fn log_live(&self) {
+        if !live::due() {
+            return;
+        }
+        use core::sync::atomic::Ordering::Relaxed;
+        let mib = |bytes: i64| bytes >> 20;
+        let segment = |group| {
+            self.shared
+                .adapter
+                .query_video_memory_info(group)
+                .map(|info| (info.CurrentUsage >> 20, info.Budget >> 20))
+                .unwrap_or_default()
+        };
+        let (local, local_budget) = segment(Dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+        let (non_local, non_local_budget) = segment(Dxgi::DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+        let report = self.mem_allocator.inner.lock().generate_report();
+        log::warn!(
+            "BRT_DX12_STATS: CPU buffers {} in {} MiB ({} made), GPU buffers {} in {} MiB, textures {} in {} MiB, {} with memory of their own; placed {} MiB in {} MiB of {} blocks; command allocators {} ({} made), lists {} ({} made), {} lists in {} submits; Windows: local {local} of {local_budget} MiB, non-local {non_local} of {non_local_budget} MiB",
+            live::HOST_BUFFERS.load(Relaxed),
+            mib(live::HOST_BYTES.load(Relaxed)),
+            live::HOST_MADE.load(Relaxed),
+            live::DEVICE_BUFFERS.load(Relaxed),
+            mib(live::DEVICE_BYTES.load(Relaxed)),
+            live::TEXTURES.load(Relaxed),
+            mib(live::TEXTURE_BYTES.load(Relaxed)),
+            live::OWN_MEMORY.load(Relaxed),
+            report.total_allocated_bytes >> 20,
+            report.total_capacity_bytes >> 20,
+            report.blocks.len(),
+            live::ALLOCATORS_MADE.load(Relaxed) - live::ALLOCATORS_RELEASED.load(Relaxed),
+            live::ALLOCATORS_MADE.load(Relaxed),
+            live::LISTS_MADE.load(Relaxed) - live::LISTS_RELEASED.load(Relaxed),
+            live::LISTS_MADE.load(Relaxed),
+            live::LISTS_SUBMITTED.load(Relaxed),
+            live::SUBMITS.load(Relaxed),
+        );
+        log::warn!("BRT_DX12_BUFFERS: {}", live::labelled());
+        log::warn!("BRT_DX12_NAMED: {}", live::take_named());
+        log::warn!("BRT_DX12_TIMERS: {}", live::take_timers());
     }
 
     pub(crate) fn create_texture(
@@ -218,6 +551,9 @@ impl<'a> DeviceAllocationContext<'a> {
         }
 
         self.counters.texture_memory.add(allocation.size() as isize);
+        if live::on() {
+            live::count(&allocation, 1);
+        }
 
         Ok((resource, allocation))
     }
@@ -257,22 +593,33 @@ impl<'a> DeviceAllocationContext<'a> {
         resource: Direct3D12::ID3D12Resource,
         allocation: Allocation,
     ) {
-        // Make sure the resource is released before we free the allocation.
-        drop(resource);
-
         let counter = match allocation.ty {
             AllocationType::Buffer => &self.counters.buffer_memory,
             AllocationType::Texture => &self.counters.texture_memory,
             AllocationType::AccelerationStructure => &self.counters.acceleration_structure_memory,
         };
         counter.sub(allocation.size() as isize);
+        if live::on() {
+            live::count(&allocation, -1);
+        }
 
-        if let AllocationInner::Placed { inner } = allocation.inner {
-            match self.mem_allocator.inner.lock().free(inner) {
-                Ok(_) => (),
-                // TODO: Don't panic here
-                Err(e) => panic!("Failed to destroy dx12 {:?}, {e}", allocation.ty),
-            };
+        match allocation.inner {
+            // bevy-render-targets patch: an upload buffer goes back to the pool. What the
+            // pool does not keep is released here, outside its lock.
+            AllocationInner::Pooled { size } => {
+                let released = self.mem_allocator.upload_pool.lock().put(resource, size);
+                drop(released);
+            }
+            AllocationInner::Placed { inner } => {
+                // Make sure the resource is released before we free the allocation.
+                drop(resource);
+                match self.mem_allocator.inner.lock().free(inner) {
+                    Ok(_) => (),
+                    // TODO: Don't panic here
+                    Err(e) => panic!("Failed to destroy dx12 {:?}, {e}", allocation.ty),
+                };
+            }
+            AllocationInner::Committed { .. } => drop(resource),
         }
     }
 

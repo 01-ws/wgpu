@@ -210,6 +210,7 @@ impl super::Device {
             features,
             shared: Arc::new(shared),
             rtv_pool: Arc::new(Mutex::new(rtv_pool)),
+            command_pools: Arc::default(),
             dsv_pool: Mutex::new(descriptor::CpuPool::new(
                 raw.clone(),
                 Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
@@ -545,7 +546,11 @@ impl crate::Device for super::Device {
     ) -> Result<crate::BufferMapping, crate::DeviceError> {
         let mut ptr = ptr::null_mut();
         // TODO: 0 for subresource should be fine here until map and unmap buffer is subresource aware?
-        unsafe { buffer.resource.Map(0, None, Some(&mut ptr)) }.into_device_result("Map buffer")?;
+        let mapped = unsafe { buffer.resource.Map(0, None, Some(&mut ptr)) };
+        if mapped.is_err() {
+            super::log_removed_reason(&buffer.resource);
+        }
+        mapped.into_device_result("Map buffer")?;
 
         Ok(crate::BufferMapping {
             ptr: ptr::NonNull::new(unsafe { ptr.offset(range.start as isize).cast::<u8>() })
@@ -804,20 +809,13 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::CommandEncoderDescriptor<super::Queue>,
     ) -> Result<super::CommandEncoder, crate::DeviceError> {
-        let allocator: Direct3D12::ID3D12CommandAllocator = unsafe {
-            self.raw
-                .CreateCommandAllocator(Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT)
-        }
-        .into_device_result("Command allocator creation")?;
-
-        if let Some(label) = desc.label {
-            allocator.set_name(label)?;
-        }
+        // bevy-render-targets patch: an encoder has no allocator of its own (see
+        // `CommandPools`), so there is none to name.
+        let _ = desc;
 
         self.counters.command_encoders.add(1);
 
         Ok(super::CommandEncoder {
-            allocator,
             device: self.raw.clone(),
             shared: Arc::clone(&self.shared),
             mem_allocator: self.mem_allocator.clone(),
@@ -826,7 +824,8 @@ impl crate::Device for super::Device {
             intermediate_copy_bufs: Vec::new(),
             null_rtv_handle: self.null_rtv_handle,
             list: None,
-            free_lists: Vec::new(),
+            command_pools: Arc::clone(&self.command_pools),
+            lease: None,
             pass: super::PassState::new(),
             temp: super::Temp::default(),
             end_of_pass_timer_query: None,

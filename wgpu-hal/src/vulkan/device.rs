@@ -73,6 +73,44 @@ impl super::DeviceShared {
         };
     }
 
+    /// bevy-render-targets patch: makes the framebuffer `key` describes.
+    pub(super) fn create_framebuffer(&self, key: &super::FramebufferKey) -> vk::Framebuffer {
+        let vk_info = vk::FramebufferCreateInfo::default()
+            .render_pass(key.raw_pass)
+            .width(key.extent.width)
+            .height(key.extent.height)
+            .layers(key.extent.depth_or_array_layers)
+            .attachments(&key.attachment_views);
+
+        unsafe { self.raw.create_framebuffer(&vk_info, None).unwrap() }
+    }
+
+    /// bevy-render-targets patch: the framebuffer for `key`, from those the
+    /// device keeps (see `FramebufferCache`), made if it is not among them.
+    pub(super) fn make_framebuffer(&self, key: super::FramebufferKey) -> vk::Framebuffer {
+        let mut cache = self.framebuffers.lock();
+        if let Some(&raw) = cache.by_key.get(&key) {
+            return raw;
+        }
+        let raw = self.create_framebuffer(&key);
+        for &view in key.attachment_identities.iter() {
+            cache.by_view.entry(view).or_default().push(key.clone());
+        }
+        cache.by_key.insert(key, raw);
+        raw
+    }
+
+    /// bevy-render-targets patch: destroys the framebuffers the device keeps
+    /// that have `view` as an attachment. Called before the view is destroyed,
+    /// which is when no submitted command buffer uses it any more.
+    pub(super) fn evict_framebuffers(&self, view: super::ResourceIdentity<vk::ImageView>) {
+        let mut evicted = Vec::new();
+        self.framebuffers.lock().evict(view, &mut evicted);
+        for raw in evicted {
+            unsafe { self.raw.destroy_framebuffer(raw, None) };
+        }
+    }
+
     pub fn make_render_pass(
         &self,
         key: super::RenderPassKey,
@@ -988,8 +1026,34 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::BufferDescriptor,
     ) -> Result<super::Buffer, crate::DeviceError> {
+        // bevy-render-targets patch: a staging buffer is one of those the device
+        // keeps, if one of its class is idle, and is made at its class's size
+        // if none is (see `StagingPool`).
+        let staging_class = if desc.memory_flags.contains(crate::MemoryFlags::TRANSIENT)
+            && desc.usage == (wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC)
+            && !super::STAGING_BUFFERS_NOT_KEPT.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            super::StagingPool::class_size(desc.size)
+        } else {
+            None
+        };
+        if let Some(class_size) = staging_class {
+            let kept = self.staging_pool.lock().take(class_size);
+            if let Some((raw, allocation)) = kept {
+                self.counters.buffer_memory.add(allocation.size() as isize);
+                self.counters.buffers.add(1);
+                return Ok(super::Buffer {
+                    raw,
+                    staging_class,
+                    ownership: super::BufferOwnership::Managed(Mutex::new(
+                        super::BufferMemoryBacking::Managed(allocation),
+                    )),
+                });
+            }
+        }
+
         let vk_info = vk::BufferCreateInfo::default()
-            .size(desc.size)
+            .size(staging_class.unwrap_or(desc.size))
             .usage(conv::map_buffer_usage(desc.usage))
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
 
@@ -1065,12 +1129,45 @@ impl crate::Device for super::Device {
 
         Ok(super::Buffer {
             raw,
+            staging_class,
             ownership: super::BufferOwnership::Managed(Mutex::new(
                 super::BufferMemoryBacking::Managed(allocation),
             )),
         })
     }
     unsafe fn destroy_buffer(&self, buffer: super::Buffer) {
+        // bevy-render-targets patch: a staging buffer goes back to the device's
+        // pool (see `StagingPool`). The GPU has finished with it: wgpu-core
+        // destroys one only when its submission is done.
+        let buffer = match buffer {
+            super::Buffer {
+                raw,
+                staging_class: Some(class_size),
+                ownership: super::BufferOwnership::Managed(backing),
+            } => match backing.into_inner() {
+                super::BufferMemoryBacking::Managed(allocation)
+                    if !super::STAGING_BUFFERS_NOT_KEPT
+                        .load(core::sync::atomic::Ordering::Relaxed) =>
+                {
+                    self.counters.buffer_memory.sub(allocation.size() as isize);
+                    self.counters.buffers.sub(1);
+                    let released = self.staging_pool.lock().put(raw, allocation, class_size);
+                    for (raw, allocation) in released {
+                        unsafe { self.shared.raw.destroy_buffer(raw, None) };
+                        if let Err(err) = self.mem_allocator.lock().free(allocation) {
+                            log::warn!("Failed to free buffer allocation: {err}");
+                        }
+                    }
+                    return;
+                }
+                backing => super::Buffer {
+                    raw,
+                    staging_class: None,
+                    ownership: super::BufferOwnership::Managed(Mutex::new(backing)),
+                },
+            },
+            buffer => buffer,
+        };
         match buffer.ownership {
             super::BufferOwnership::Managed(allocation) => {
                 unsafe { self.shared.raw.destroy_buffer(buffer.raw, None) };
@@ -1302,6 +1399,8 @@ impl crate::Device for super::Device {
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
+        // bevy-render-targets patch: with the framebuffers the device keeps for it.
+        self.shared.evict_framebuffers(view.view_identity);
         unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
 
         self.counters.texture_views.sub(1);
@@ -1373,33 +1472,24 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::CommandEncoderDescriptor<super::Queue>,
     ) -> Result<super::CommandEncoder, crate::DeviceError> {
-        let vk_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(desc.queue.family_index)
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-
-        let raw = unsafe {
-            self.shared
-                .raw
-                .create_command_pool(&vk_info, None)
-                .map_err(super::map_host_device_oom_err)?
-        };
+        // bevy-render-targets patch: an encoder has no command pool of its own (see
+        // `CommandPools`).
+        let _ = desc;
 
         self.counters.command_encoders.add(1);
 
         Ok(super::CommandEncoder {
-            raw,
             device: Arc::clone(&self.shared),
             active: vk::CommandBuffer::null(),
             bind_point: vk::PipelineBindPoint::default(),
             temp: super::Temp::default(),
-            free: Vec::new(),
-            discarded: Vec::new(),
             rpass_debug_marker_active: false,
             end_of_pass_timer_query: None,
             framebuffers: Default::default(),
             temp_texture_views: Default::default(),
             counters: Arc::clone(&self.counters),
             current_pipeline_is_multiview: false,
+            lease: None,
         })
     }
 

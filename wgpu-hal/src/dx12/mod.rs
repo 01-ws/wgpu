@@ -273,6 +273,35 @@ impl D3D12Lib {
         result__.ok_or(crate::DeviceError::Unexpected).map(Some)
     }
 
+    /// bevy-render-targets patch: with `BRT_DX12_DRED` set, D3D12 keeps what each command
+    /// list last ran and what lay at a faulting address, for [`log_removed_reason`] to print
+    /// when the device is taken away. Before any device is made, as it has to be.
+    pub(super) fn enable_removed_data(&self) {
+        if std::env::var_os("BRT_DX12_DRED").is_none() {
+            return;
+        }
+        type Fun = extern "system" fn(
+            riid: *const windows_core::GUID,
+            ppvdebug: *mut *mut ffi::c_void,
+        ) -> windows_core::HRESULT;
+        let Ok(func) = (unsafe { self.lib.get::<Fun>(c"D3D12GetDebugInterface".to_bytes()) }) else {
+            return;
+        };
+        let mut settings: Option<Direct3D12::ID3D12DeviceRemovedExtendedDataSettings> = None;
+        let found = (func)(
+            &Direct3D12::ID3D12DeviceRemovedExtendedDataSettings::IID,
+            <*mut _>::cast(&mut settings),
+        );
+        match (found.ok(), settings) {
+            (Ok(()), Some(settings)) => unsafe {
+                settings.SetAutoBreadcrumbsEnablement(Direct3D12::D3D12_DRED_ENABLEMENT_FORCED_ON);
+                settings.SetPageFaultEnablement(Direct3D12::D3D12_DRED_ENABLEMENT_FORCED_ON);
+                log::warn!("BRT_DX12_DRED: device removed extended data is on");
+            },
+            (found, _) => log::warn!("BRT_DX12_DRED: no device removed extended data ({found:?})"),
+        }
+    }
+
     /// Calls D3D12GetInterface to obtain a COM interface by CLSID and IID.
     ///
     /// This is used by the Independent Devices API to obtain `ID3D12SDKConfiguration1`.
@@ -770,6 +799,9 @@ pub struct Device {
     options: wgt::Dx12BackendOptions,
     // CPU only pools
     rtv_pool: Arc<Mutex<descriptor::CpuPool>>,
+    /// bevy-render-targets patch: closed command lists and the command allocators, for any
+    /// encoder (see `CommandPools`).
+    command_pools: Arc<CommandPools>,
     dsv_pool: Mutex<descriptor::CpuPool>,
     srv_uav_pool: Mutex<descriptor::CpuPool>,
     // library
@@ -980,7 +1012,6 @@ impl PassState {
 // Any state in this struct that may be dirty after an abandoned encoding must
 // be reset for reused encoders in `begin_encoding`.
 pub struct CommandEncoder {
-    allocator: Direct3D12::ID3D12CommandAllocator,
     device: Direct3D12::ID3D12Device,
     shared: Arc<DeviceShared>,
     mem_allocator: Allocator,
@@ -992,7 +1023,11 @@ pub struct CommandEncoder {
 
     null_rtv_handle: descriptor::Handle,
     list: Option<Direct3D12::ID3D12GraphicsCommandList>,
-    free_lists: Vec<Direct3D12::ID3D12GraphicsCommandList>,
+    /// bevy-render-targets patch: see `CommandPools`.
+    command_pools: Arc<CommandPools>,
+    /// bevy-render-targets patch: the allocator the open list is recorded on (see
+    /// `AllocatorPool`).
+    lease: Option<AllocatorLease>,
     pass: PassState,
     temp: Temp,
 
@@ -1009,8 +1044,7 @@ unsafe impl Sync for CommandEncoder {}
 impl fmt::Debug for CommandEncoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommandEncoder")
-            .field("allocator", &self.allocator)
-            .field("device", &self.allocator)
+            .field("lease", &self.lease)
             .finish()
     }
 }
@@ -1018,6 +1052,9 @@ impl fmt::Debug for CommandEncoder {
 #[derive(Debug)]
 pub struct CommandBuffer {
     raw: Direct3D12::ID3D12GraphicsCommandList,
+    /// bevy-render-targets patch: the allocator the list was recorded on is not reset
+    /// until the list has come back (see `AllocatorPool`).
+    lease: AllocatorLease,
 }
 
 impl crate::DynCommandBuffer for CommandBuffer {}
@@ -1768,6 +1805,459 @@ impl crate::Surface for Surface {
     }
 }
 
+/// bevy-render-targets patch: why Windows took the device away, said once.
+///
+/// A failed call says only that the device is gone ("The GPU device instance has been
+/// suspended"); the reason is the device's to give: hung, driver error, reset, out of memory.
+/// With `BRT_DX12_DRED` set as the device was made ([`D3D12Lib::enable_removed_data`]) the
+/// command lists that had not finished are listed with the last thing each ran, and what was
+/// at a faulting address. `child` is anything of the device's: a list, a queue, a buffer.
+pub(super) fn log_removed_reason<T: Interface>(child: &T) {
+    static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let Ok(child) = child.cast::<Direct3D12::ID3D12DeviceChild>() else {
+        return;
+    };
+    let mut device: Option<Direct3D12::ID3D12Device> = None;
+    if unsafe { child.GetDevice(&mut device) }.is_err() {
+        return;
+    }
+    let Some(device) = device else {
+        return;
+    };
+    let Err(reason) = (unsafe { device.GetDeviceRemovedReason() }) else {
+        // The device is there: the call failed for a reason of its own.
+        return;
+    };
+    if SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    log::error!("device removed, reason: {reason}");
+    let Ok(data) = device.cast::<Direct3D12::ID3D12DeviceRemovedExtendedData>() else {
+        return;
+    };
+    let name = |narrow: *const u8, wide: windows_core::PCWSTR| -> String {
+        if !wide.is_null() {
+            unsafe { wide.to_string() }.unwrap_or_default()
+        } else if !narrow.is_null() {
+            unsafe { ffi::CStr::from_ptr(narrow.cast()) }.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        }
+    };
+    match unsafe { data.GetAutoBreadcrumbsOutput() } {
+        Ok(output) => {
+            let mut node = output.pHeadAutoBreadcrumbNode;
+            let mut listed = 0;
+            while !node.is_null() && listed < 64 {
+                let at = unsafe { &*node };
+                let done = if at.pLastBreadcrumbValue.is_null() {
+                    0
+                } else {
+                    unsafe { *at.pLastBreadcrumbValue }
+                };
+                // A list that ran to its end is not where the GPU stopped.
+                if done < at.BreadcrumbCount {
+                    let history = if at.pCommandHistory.is_null() {
+                        &[][..]
+                    } else {
+                        unsafe { core::slice::from_raw_parts(at.pCommandHistory, at.BreadcrumbCount as usize) }
+                    };
+                    let from = (done as usize).saturating_sub(4);
+                    let to = (done as usize + 3).min(history.len());
+                    let ops: Vec<i32> = history[from..to].iter().map(|op| op.0).collect();
+                    log::error!(
+                        "device removed: list {:?} on queue {:?} ran {done} of {} operations; operations {from} to {to} (D3D12_AUTO_BREADCRUMB_OP): {ops:?}",
+                        name(at.pCommandListDebugNameA, at.pCommandListDebugNameW),
+                        name(at.pCommandQueueDebugNameA, at.pCommandQueueDebugNameW),
+                        at.BreadcrumbCount,
+                    );
+                    listed += 1;
+                }
+                node = at.pNext;
+            }
+            if listed == 0 {
+                log::error!("device removed: no command list of this device was part way through");
+            }
+        }
+        Err(err) => log::error!("device removed: no breadcrumbs ({err}); set BRT_DX12_DRED for them"),
+    }
+    if let Ok(fault) = unsafe { data.GetPageFaultAllocationOutput() } {
+        if fault.PageFaultVA != 0 {
+            log::error!("device removed: page fault at {:#x}", fault.PageFaultVA);
+            for (what, head) in [
+                ("existing", fault.pHeadExistingAllocationNode),
+                ("freed", fault.pHeadRecentFreedAllocationNode),
+            ] {
+                let mut node = head;
+                let mut listed = 0;
+                while !node.is_null() && listed < 16 {
+                    let at = unsafe { &*node };
+                    log::error!(
+                        "device removed: {what} there: {:?} (D3D12_DRED_ALLOCATION_TYPE {})",
+                        name(at.ObjectNameA, at.ObjectNameW),
+                        at.AllocationType.0,
+                    );
+                    listed += 1;
+                    node = at.pNext;
+                }
+            }
+        }
+    }
+}
+
+/// bevy-render-targets patch: what the device's command encoders share: its closed command
+/// lists and its command allocators.
+///
+/// wgpu-core opens a command list for every pass, and one more for the barriers before
+/// it, and it pools its encoders and never has fewer again. Upstream gives each encoder an
+/// allocator of its own and keeps the encoder's closed lists with it. That is the driver's
+/// memory in the system's (D3D12's non-local segment), and it only grows:
+///
+/// - An allocator that has recorded anything holds 1 MiB at least on AMD's driver, and
+///   keeps the memory of the biggest recording it ever had. A list holds 64 KiB and takes
+///   0.1 ms to make, twice both under the D3D12 debug layer (RX 6850M XT, driver
+///   32.0.21045).
+/// - It is memory the system cannot page out, and when the system has no more of it to
+///   give, AMD's driver resets the device (`DXGI_ERROR_DEVICE_RESET`, nothing in Windows'
+///   log). On a device that has drawn nothing, 5,742 allocators with one empty list
+///   recorded on each do it on a 16 GB machine (4,008 under the debug layer); in a flight
+///   of the Atompunk Factory, with 2 to 3 GB of the machine's memory left, 2.2 GB did.
+/// - A frame of many views makes hundreds of encoders: the Atompunk Factory at night draws
+///   39 views in about 700 lists, 400 to 650 encoders stay pooled, and over a minute every
+///   one of their allocators has had a big recording once. FSR frame generation did the
+///   same with one big recording a frame (D3D12 debug layer: "Kernel memory failure",
+///   message 834).
+///
+/// So the lists are in one pool ([`ListPool`]) and the allocators in another
+/// ([`AllocatorPool`]), and an encoder owns neither.
+#[derive(Default)]
+struct CommandPools {
+    lists: Mutex<ListPool>,
+    allocators: Mutex<AllocatorPool>,
+}
+
+/// The device's closed command lists, kept for the next recording.
+///
+/// The pool keeps what the frames in flight use, however many that is. A limit of 1,024
+/// was tried: with three frames of 700 lists in flight the lists that came back went over
+/// it and were released, to be made again for the next frame, 1,200 a second and 40% of
+/// the frame time on AMD's driver under the D3D12 debug layer.
+///
+/// What a stretch needed and the next does not is given back slowly: every `WINDOW` the
+/// pool counts the lists nothing asked for in it, and releases half of them, one in every
+/// `RELEASE_ONE_IN` that come back. The list longest idle is the next one used, so none
+/// stays with an allocator the pool has released.
+#[derive(Default)]
+struct ListPool {
+    idle: alloc::collections::VecDeque<Direct3D12::ID3D12GraphicsCommandList>,
+    /// The fewest idle lists since the window began: those nothing asked for in it.
+    least_idle: usize,
+    window_began: Option<std::time::Instant>,
+    /// Lists still to release of those the last window did not need.
+    surplus: usize,
+    /// Lists that came back since the last one released.
+    returned: u32,
+}
+
+impl ListPool {
+    const WINDOW: core::time::Duration = core::time::Duration::from_secs(5);
+    const RELEASE_ONE_IN: u32 = 64;
+    /// More idle lists than any frame has a use for: a recording that never ends its lists
+    /// is a fault, and the pool does not keep them for it.
+    const MAX_IDLE: usize = 16384;
+
+    fn pop(&mut self) -> Option<Direct3D12::ID3D12GraphicsCommandList> {
+        let list = self.idle.pop_front();
+        self.least_idle = self.least_idle.min(self.idle.len());
+        list
+    }
+
+    /// Takes a list back. The one the pool does not keep is returned, to be released
+    /// outside the pool's lock.
+    fn push(
+        &mut self,
+        list: Direct3D12::ID3D12GraphicsCommandList,
+        now: std::time::Instant,
+    ) -> Option<Direct3D12::ID3D12GraphicsCommandList> {
+        match self.window_began {
+            Some(began) if now.duration_since(began) < Self::WINDOW => {}
+            Some(_) => {
+                self.surplus = self.least_idle / 2;
+                self.least_idle = self.idle.len();
+                self.window_began = Some(now);
+            }
+            None => {
+                self.least_idle = self.idle.len();
+                self.window_began = Some(now);
+            }
+        }
+        self.returned += 1;
+        if self.surplus > 0 && self.returned >= Self::RELEASE_ONE_IN {
+            self.surplus -= 1;
+            self.returned = 0;
+            return Some(list);
+        }
+        if self.idle.len() >= Self::MAX_IDLE {
+            return Some(list);
+        }
+        self.idle.push_back(list);
+        None
+    }
+}
+
+/// One of the device's command allocators.
+struct AllocatorSlot {
+    raw: Direct3D12::ID3D12CommandAllocator,
+    /// A list is being recorded on it: D3D12 allows one at a time.
+    leased: bool,
+    /// It is in `AllocatorPool::ready`.
+    ready: bool,
+    /// Lists recorded on it since its last reset.
+    recorded: u32,
+    /// Resets since it was made.
+    resets: u32,
+    /// Of those, the ones that have not come back: the GPU may still be running them, and
+    /// the allocator cannot be reset before it has.
+    outstanding: u32,
+}
+
+/// The device's command allocators, shared by its encoders one list at a time.
+///
+/// D3D12 asks two things of an allocator: one list recording on it at a time, and no reset
+/// while the GPU may still run a list recorded on it. Nothing ties it to an encoder. So a
+/// list takes an allocator for as long as it is recorded ([`AllocatorLease`]), the one last
+/// used first, and the same few allocators record every encoder's lists one after another.
+/// An allocator that has recorded `RETIRE_AFTER` lists takes no more until all of them
+/// have come back; then it is reset, which is when its memory is used again.
+///
+/// The device then has the allocators its frames in flight fill, a few tens, where it had
+/// one for every encoder wgpu-core ever pooled, and each holds what `RETIRE_AFTER` lists
+/// took, not the biggest recording of any encoder.
+#[derive(Default)]
+struct AllocatorPool {
+    slots: Vec<Option<AllocatorSlot>>,
+    /// Indices of `slots` that are empty.
+    free: Vec<u32>,
+    /// The allocators that take another list, the one last used on top.
+    ready: Vec<u32>,
+    /// The fewest ready since the window began: those nothing recorded on in it.
+    least_ready: usize,
+    window_began: Option<std::time::Instant>,
+}
+
+impl AllocatorPool {
+    /// Lists an allocator records before it waits for them to come back.
+    const RETIRE_AFTER: u32 = 64;
+    /// An allocator is released after this many resets, and the next list that finds none
+    /// ready has a new one made: an allocator keeps the memory of the most it ever
+    /// recorded, and this is how one that is always in use gives that back. A few tens of
+    /// allocators reset every few frames: one is made every few seconds.
+    const RELEASE_AFTER_RESETS: u32 = 256;
+    /// Every window, half of the allocators nothing recorded on in it are released: an
+    /// allocator does not shrink, so this is how a heavy stretch's memory comes back.
+    const WINDOW: core::time::Duration = core::time::Duration::from_secs(5);
+
+    /// An allocator to record one list on, if one is ready.
+    fn lease(&mut self) -> Option<(u32, Direct3D12::ID3D12CommandAllocator)> {
+        let index = self.ready.pop()?;
+        self.least_ready = self.least_ready.min(self.ready.len());
+        let slot = self.slots[index as usize].as_mut()?;
+        slot.ready = false;
+        slot.leased = true;
+        Some((index, slot.raw.clone()))
+    }
+
+    /// Takes a new allocator, leased to the caller.
+    fn insert(&mut self, raw: Direct3D12::ID3D12CommandAllocator) -> u32 {
+        let slot = Some(AllocatorSlot {
+            raw,
+            leased: true,
+            ready: false,
+            recorded: 0,
+            resets: 0,
+            outstanding: 0,
+        });
+        match self.free.pop() {
+            Some(index) => {
+                self.slots[index as usize] = slot;
+                index
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() as u32 - 1
+            }
+        }
+    }
+
+    /// The recording on `index` has ended. `kept`: its list is a command buffer now, and
+    /// comes back with [`Self::list_back`].
+    fn recorded(&mut self, index: u32, kept: bool) -> Option<Direct3D12::ID3D12CommandAllocator> {
+        if let Some(slot) = self.slots[index as usize].as_mut() {
+            slot.leased = false;
+            slot.recorded += 1;
+            slot.outstanding += kept as u32;
+        }
+        self.settle(index)
+    }
+
+    /// A list recorded on `index` has come back: the GPU is done with it.
+    fn list_back(&mut self, index: u32) -> Option<Direct3D12::ID3D12CommandAllocator> {
+        if let Some(slot) = self.slots[index as usize].as_mut() {
+            slot.outstanding = slot.outstanding.saturating_sub(1);
+        }
+        self.settle(index)
+    }
+
+    /// Resets an allocator all of whose lists are back, and has it ready if it takes
+    /// another list. An allocator that will not reset, or has been reset
+    /// `RELEASE_AFTER_RESETS` times, is returned, for the caller to release.
+    fn settle(&mut self, index: u32) -> Option<Direct3D12::ID3D12CommandAllocator> {
+        let slot = self.slots[index as usize].as_mut()?;
+        if slot.leased {
+            return None;
+        }
+        if slot.outstanding == 0 && slot.recorded > 0 {
+            let timed = suballocation::live::Timed::start(&suballocation::live::T_ALLOCATOR_RESET);
+            let reset = unsafe { slot.raw.Reset() };
+            drop(timed);
+            slot.resets += 1;
+            if let Err(e) = &reset {
+                log::error!("ID3D12CommandAllocator::Reset() failed with {e}");
+            }
+            if reset.is_err() || slot.resets >= Self::RELEASE_AFTER_RESETS {
+                if slot.ready {
+                    self.ready.retain(|ready| *ready != index);
+                }
+                self.free.push(index);
+                return self.slots[index as usize].take().map(|slot| slot.raw);
+            }
+            slot.recorded = 0;
+        }
+        if !slot.ready && (slot.outstanding == 0 || slot.recorded < Self::RETIRE_AFTER) {
+            slot.ready = true;
+            self.ready.push(index);
+        }
+        None
+    }
+
+    /// Once a window: half of the allocators nothing recorded on in it, for the caller to
+    /// release.
+    fn trim(&mut self, now: std::time::Instant) -> Vec<Direct3D12::ID3D12CommandAllocator> {
+        let surplus = match self.window_began {
+            Some(began) if now.duration_since(began) < Self::WINDOW => return Vec::new(),
+            Some(_) => self.least_ready / 2,
+            None => 0,
+        };
+        self.window_began = Some(now);
+        // The ones nothing recorded on are at the bottom: the last used is taken first.
+        let mut released = Vec::new();
+        let mut kept = Vec::new();
+        for index in self.ready.drain(..surplus.min(self.ready.len())) {
+            match self.slots[index as usize].take() {
+                Some(slot) if slot.outstanding == 0 => {
+                    self.free.push(index);
+                    released.push(slot.raw);
+                }
+                slot => {
+                    self.slots[index as usize] = slot;
+                    kept.push(index);
+                }
+            }
+        }
+        self.ready.splice(0..0, kept);
+        self.least_ready = self.ready.len();
+        released
+    }
+}
+
+/// A list's hold on the allocator it is, or was, recorded on (see [`AllocatorPool`]).
+/// Dropped when the list comes back, or with a recording that was given up.
+struct AllocatorLease {
+    pools: Arc<CommandPools>,
+    index: u32,
+    /// The list is still being recorded.
+    recording: bool,
+}
+
+impl AllocatorLease {
+    /// The list is closed and goes on as a command buffer.
+    fn recorded(&mut self) {
+        self.recording = false;
+        self.pools.end_recording(self.index, true);
+    }
+}
+
+impl Drop for AllocatorLease {
+    fn drop(&mut self) {
+        if self.recording {
+            self.pools.end_recording(self.index, false);
+        } else {
+            let released = self.pools.allocators.lock().list_back(self.index);
+            suballocation::live::allocators_released(released.is_some() as u64);
+            drop(released);
+        }
+    }
+}
+
+impl fmt::Debug for AllocatorLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AllocatorLease")
+            .field("index", &self.index)
+            .field("recording", &self.recording)
+            .finish()
+    }
+}
+
+impl CommandPools {
+    fn pop_list(&self) -> Option<Direct3D12::ID3D12GraphicsCommandList> {
+        self.lists.lock().pop()
+    }
+
+    fn push_list(&self, list: Direct3D12::ID3D12GraphicsCommandList) {
+        let released = self.lists.lock().push(list, std::time::Instant::now());
+        suballocation::live::lists_released(released.is_some() as u64);
+        drop(released);
+    }
+
+    /// An allocator to record one list on, and the hold on it.
+    fn lease(
+        self: &Arc<Self>,
+        device: &Direct3D12::ID3D12Device,
+    ) -> Result<(AllocatorLease, Direct3D12::ID3D12CommandAllocator), crate::DeviceError> {
+        let pooled = self.allocators.lock().lease();
+        let (index, raw) = match pooled {
+            Some(pooled) => pooled,
+            None => {
+                suballocation::live::ALLOCATORS_MADE
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                let raw: Direct3D12::ID3D12CommandAllocator = unsafe {
+                    device.CreateCommandAllocator(Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT)
+                }
+                .into_device_result("Command allocator creation")?;
+                (self.allocators.lock().insert(raw.clone()), raw)
+            }
+        };
+        let lease = AllocatorLease {
+            pools: Arc::clone(self),
+            index,
+            recording: true,
+        };
+        Ok((lease, raw))
+    }
+
+    fn end_recording(&self, index: u32, kept: bool) {
+        let released = {
+            let mut allocators = self.allocators.lock();
+            let unusable = allocators.recorded(index, kept);
+            let mut released = allocators.trim(std::time::Instant::now());
+            released.extend(unusable);
+            released
+        };
+        suballocation::live::allocators_released(released.len() as u64);
+        drop(released);
+    }
+}
+
 impl crate::Queue for Queue {
     type A = Api;
 
@@ -1782,6 +2272,9 @@ impl crate::Queue for Queue {
         for cmd_buf in command_buffers {
             temp_lists.push(Some(cmd_buf.raw.clone().into()));
         }
+        suballocation::live::SUBMITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        suballocation::live::LISTS_SUBMITTED
+            .fetch_add(temp_lists.len() as u64, core::sync::atomic::Ordering::Relaxed);
 
         // Drain caller-staged waits before ExecuteCommandLists so the
         // GPU queue blocks on each foreign signal before running our
@@ -1796,7 +2289,10 @@ impl crate::Queue for Queue {
 
         {
             profiling::scope!("ID3D12CommandQueue::ExecuteCommandLists");
+            let timed = suballocation::live::Timed::start(&suballocation::live::T_EXECUTE);
             unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
+            drop(timed);
+            log_removed_reason(&self.raw);
         }
 
         unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }
@@ -1838,6 +2334,7 @@ impl crate::Queue for Queue {
         };
 
         profiling::scope!("IDXGISwapchain3::Present");
+        let _timed = suballocation::live::Timed::start(&suballocation::live::T_PRESENT);
         unsafe { sc.raw.Present(interval, flags) }
             .ok()
             .into_device_result("Present")?;
