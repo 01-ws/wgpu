@@ -5,7 +5,7 @@
 //
 // Percentages in comments are the portion of tests that are passing. Some
 // failures that are intermittent or platform-dependent are marked with `***`.
-// Many populated by Claude and may be wrong.
+// Many may be wrong.
 //
 // Linked issues may not cover all failures in the suite.
 //
