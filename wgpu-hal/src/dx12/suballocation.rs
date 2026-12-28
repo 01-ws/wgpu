@@ -44,6 +44,10 @@ enum AllocationInner {
 /// `Queue::write_texture` and destroys it when its submission has finished:
 /// about 500 a frame in a Bevy scene, which was most of the frame time.
 ///
+/// Where buffers are placed in the allocator's heaps one is cheaper to make
+/// and not free: a match of Mythics made and released fifty a frame on an RTX
+/// 4090. They are kept there as well since 28 December 2026.
+///
 /// Only buffers created with [`crate::MemoryFlags::TRANSIENT`] come here.
 /// wgpu-core sets that flag on its staging buffers and nothing else, writes
 /// all of a staging buffer before it is used, and frees it only after the GPU
@@ -66,9 +70,11 @@ impl UploadPool {
     const CLASS_BYTES: u64 = 64 << 20;
     /// An idle buffer nobody has asked for in this long is released.
     const MAX_IDLE: Duration = Duration::from_secs(5);
-    const TRIM_INTERVAL: Duration = Duration::from_millis(500);
-    /// Buffers released from one class in one trim, to spread the cost.
-    const TRIM_BATCH: usize = 64;
+    const TRIM_INTERVAL: Duration = Duration::from_millis(50);
+    /// Buffers released from one class in one trim, to spread the cost: releasing one takes
+    /// the driver up to a tenth of a millisecond, and 64 at once, after a level's loading, were
+    /// a frame 7 ms long every half second for some seconds.
+    const TRIM_BATCH: usize = 3;
 
     /// The class size for a buffer of `size` bytes, if such buffers are pooled.
     fn class_size(size: u64) -> Option<u64> {
@@ -429,10 +435,9 @@ impl<'a> DeviceAllocationContext<'a> {
 
         let mut raw_desc = conv::map_buffer_descriptor(desc);
 
-        // bevy-render-targets patch: without suballocation, wgpu-core's staging buffers are
-        // reused instead of created and destroyed every frame (`UploadPool`).
-        let pool_class = (!self.shared.private_caps.suballocation_supported
-            && location == MemoryLocation::CpuToGpu
+        // bevy-render-targets patch: wgpu-core's staging buffers are reused instead of created
+        // and destroyed every frame (`UploadPool`), on every adapter.
+        let pool_class = (location == MemoryLocation::CpuToGpu
             && desc.memory_flags.contains(crate::MemoryFlags::TRANSIENT))
         .then(|| UploadPool::class_size(raw_desc.Width))
         .flatten();
@@ -454,7 +459,11 @@ impl<'a> DeviceAllocationContext<'a> {
         let allocation_info =
             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
 
-        let (resource, mut allocation) = if self.shared.private_caps.suballocation_supported {
+        // One that is kept has memory of its own: it stays for as long as it is asked for, and
+        // would hold a block of the allocator's open for that long.
+        let (resource, mut allocation) = if self.shared.private_caps.suballocation_supported
+            && pool_class.is_none()
+        {
             self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
         } else {
             let (resource, allocation) = self.create_committed_buffer(raw_desc, location)?;

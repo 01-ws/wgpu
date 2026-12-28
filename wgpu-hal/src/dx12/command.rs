@@ -385,6 +385,21 @@ impl super::CommandEncoder {
     }
 }
 
+/// bevy-render-targets patch: whether command lists are given their labels as names.
+///
+/// D3D12 copies a name for every list, every frame: a hundred and forty lists of a match took a
+/// tenth of a millisecond. The names are read by the debug layer, by a graphics debugger and by
+/// what is logged of a lost device: an instance made for debugging has them (`WGPU_DEBUG=1` asks
+/// for one), and a run that logs what this backend holds or a lost device's last work.
+fn lists_are_named(caps: &super::PrivateCapabilities) -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    caps.instance_flags
+        .intersects(wgt::InstanceFlags::DEBUG | wgt::InstanceFlags::VALIDATION)
+        || *ASKED.get_or_init(|| {
+            std::env::var_os("BRT_DX12_STATS").is_some() || std::env::var_os("BRT_DX12_DRED").is_some()
+        })
+}
+
 impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
@@ -431,7 +446,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .into_device_result("Create command list")?
         };
 
-        if let Some(label) = label {
+        // bevy-render-targets patch: a list is named where somebody reads the names.
+        if let Some(label) = label.filter(|_| lists_are_named(&self.shared.private_caps)) {
             let _timed = super::suballocation::live::Timed::start(&super::suballocation::live::T_NAME);
             list.set_name(label)?;
         }
