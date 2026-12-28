@@ -387,7 +387,6 @@ pub enum DeviceError {
     Unexpected,
 }
 
-#[cfg(any(dx12, vulkan))]
 /// bevy-render-targets patch: says where an out-of-memory answer came from, the first
 /// few times. wgpu-core loses the device on most of them, and its message ("Out of
 /// memory") names neither the call nor the kind of memory.
@@ -421,6 +420,7 @@ pub(crate) fn test_device_loss() -> bool {
         && !DONE.swap(true, core::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(any(dx12, vulkan))]
 impl From<gpu_allocator::AllocationError> for DeviceError {
     fn from(result: gpu_allocator::AllocationError) -> Self {
         match result {
