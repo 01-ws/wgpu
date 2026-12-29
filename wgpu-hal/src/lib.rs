@@ -387,7 +387,7 @@ pub enum DeviceError {
     Unexpected,
 }
 
-/// bevy-render-targets patch: says where an out-of-memory answer came from, the first
+/// mythics-engine patch: says where an out-of-memory answer came from, the first
 /// few times. wgpu-core loses the device on most of them, and its message ("Out of
 /// memory") names neither the call nor the kind of memory.
 #[allow(dead_code, reason = "used by the backends that can run out")]
@@ -402,7 +402,7 @@ pub(crate) fn note_out_of_memory(what: &dyn fmt::Debug) {
     }
 }
 
-/// bevy-render-targets patch: `BRT_TEST_DEVICE_LOSS=<seconds>` has the backend answer,
+/// mythics-engine patch: `MYTHICS_TEST_DEVICE_LOSS=<seconds>` has the backend answer,
 /// from that long after its first command buffer, as a driver that has lost the device
 /// answers: the next command buffer is refused with [`DeviceError::Lost`], and wgpu-core
 /// loses the device on it. For trying what an application does then, on any GPU.
@@ -410,7 +410,7 @@ pub(crate) fn note_out_of_memory(what: &dyn fmt::Debug) {
 pub(crate) fn test_device_loss() -> bool {
     static AT: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
     let at = AT.get_or_init(|| {
-        let seconds = std::env::var("BRT_TEST_DEVICE_LOSS").ok()?.parse::<f32>().ok()?;
+        let seconds = std::env::var("MYTHICS_TEST_DEVICE_LOSS").ok()?.parse::<f32>().ok()?;
         Some(std::time::Instant::now() + core::time::Duration::from_secs_f32(seconds.max(0.0)))
     });
     // Once for the process: a device made after the loss (an application that rebuilds

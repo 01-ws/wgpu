@@ -1358,7 +1358,7 @@ impl Queue {
             .map_err(|(index, e)| (index, e.into()))?;
         let submit_index = submission.index;
 
-        // bevy-render-targets patch: the three parts of a submission, timed.
+        // mythics-engine patch: the three parts of a submission, timed.
         let since = mythics_patches::clock_start();
         let res = 'error: {
             let mut used_surface_textures = track::TextureUsageScope::default();

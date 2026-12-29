@@ -73,7 +73,7 @@ impl super::DeviceShared {
         };
     }
 
-    /// bevy-render-targets patch: makes the framebuffer `key` describes.
+    /// mythics-engine patch: makes the framebuffer `key` describes.
     pub(super) fn create_framebuffer(&self, key: &super::FramebufferKey) -> vk::Framebuffer {
         let vk_info = vk::FramebufferCreateInfo::default()
             .render_pass(key.raw_pass)
@@ -85,7 +85,7 @@ impl super::DeviceShared {
         unsafe { self.raw.create_framebuffer(&vk_info, None).unwrap() }
     }
 
-    /// bevy-render-targets patch: the framebuffer for `key`, from those the
+    /// mythics-engine patch: the framebuffer for `key`, from those the
     /// device keeps (see `FramebufferCache`), made if it is not among them.
     pub(super) fn make_framebuffer(&self, key: super::FramebufferKey) -> vk::Framebuffer {
         let mut cache = self.framebuffers.lock();
@@ -100,7 +100,7 @@ impl super::DeviceShared {
         raw
     }
 
-    /// bevy-render-targets patch: destroys the framebuffers the device keeps
+    /// mythics-engine patch: destroys the framebuffers the device keeps
     /// that have `view` as an attachment. Called before the view is destroyed,
     /// which is when no submitted command buffer uses it any more.
     pub(super) fn evict_framebuffers(&self, view: super::ResourceIdentity<vk::ImageView>) {
@@ -1026,7 +1026,7 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::BufferDescriptor,
     ) -> Result<super::Buffer, crate::DeviceError> {
-        // bevy-render-targets patch: a staging buffer is one of those the device
+        // mythics-engine patch: a staging buffer is one of those the device
         // keeps, if one of its class is idle, and is made at its class's size
         // if none is (see `StagingPool`).
         let staging_class = if desc.memory_flags.contains(crate::MemoryFlags::TRANSIENT)
@@ -1136,7 +1136,7 @@ impl crate::Device for super::Device {
         })
     }
     unsafe fn destroy_buffer(&self, buffer: super::Buffer) {
-        // bevy-render-targets patch: a staging buffer goes back to the device's
+        // mythics-engine patch: a staging buffer goes back to the device's
         // pool (see `StagingPool`). The GPU has finished with it: wgpu-core
         // destroys one only when its submission is done.
         let buffer = match buffer {
@@ -1399,7 +1399,7 @@ impl crate::Device for super::Device {
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
-        // bevy-render-targets patch: with the framebuffers the device keeps for it.
+        // mythics-engine patch: with the framebuffers the device keeps for it.
         self.shared.evict_framebuffers(view.view_identity);
         unsafe { self.shared.raw.destroy_image_view(view.raw, None) };
 
@@ -1472,7 +1472,7 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::CommandEncoderDescriptor<super::Queue>,
     ) -> Result<super::CommandEncoder, crate::DeviceError> {
-        // bevy-render-targets patch: an encoder has no command pool of its own (see
+        // mythics-engine patch: an encoder has no command pool of its own (see
         // `CommandPools`).
         let _ = desc;
 

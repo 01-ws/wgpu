@@ -273,11 +273,11 @@ impl D3D12Lib {
         result__.ok_or(crate::DeviceError::Unexpected).map(Some)
     }
 
-    /// bevy-render-targets patch: with `BRT_DX12_DRED` set, D3D12 keeps what each command
+    /// mythics-engine patch: with `MYTHICS_DX12_DRED` set, D3D12 keeps what each command
     /// list last ran and what lay at a faulting address, for [`log_removed_reason`] to print
     /// when the device is taken away. Before any device is made, as it has to be.
     pub(super) fn enable_removed_data(&self) {
-        if std::env::var_os("BRT_DX12_DRED").is_none() {
+        if std::env::var_os("MYTHICS_DX12_DRED").is_none() {
             return;
         }
         type Fun = extern "system" fn(
@@ -296,9 +296,9 @@ impl D3D12Lib {
             (Ok(()), Some(settings)) => unsafe {
                 settings.SetAutoBreadcrumbsEnablement(Direct3D12::D3D12_DRED_ENABLEMENT_FORCED_ON);
                 settings.SetPageFaultEnablement(Direct3D12::D3D12_DRED_ENABLEMENT_FORCED_ON);
-                log::warn!("BRT_DX12_DRED: device removed extended data is on");
+                log::warn!("MYTHICS_DX12_DRED: device removed extended data is on");
             },
-            (found, _) => log::warn!("BRT_DX12_DRED: no device removed extended data ({found:?})"),
+            (found, _) => log::warn!("MYTHICS_DX12_DRED: no device removed extended data ({found:?})"),
         }
     }
 
@@ -799,7 +799,7 @@ pub struct Device {
     options: wgt::Dx12BackendOptions,
     // CPU only pools
     rtv_pool: Arc<Mutex<descriptor::CpuPool>>,
-    /// bevy-render-targets patch: closed command lists and the command allocators, for any
+    /// mythics-engine patch: closed command lists and the command allocators, for any
     /// encoder (see `CommandPools`).
     command_pools: Arc<CommandPools>,
     dsv_pool: Mutex<descriptor::CpuPool>,
@@ -1023,9 +1023,9 @@ pub struct CommandEncoder {
 
     null_rtv_handle: descriptor::Handle,
     list: Option<Direct3D12::ID3D12GraphicsCommandList>,
-    /// bevy-render-targets patch: see `CommandPools`.
+    /// mythics-engine patch: see `CommandPools`.
     command_pools: Arc<CommandPools>,
-    /// bevy-render-targets patch: the allocator the open list is recorded on (see
+    /// mythics-engine patch: the allocator the open list is recorded on (see
     /// `AllocatorPool`).
     lease: Option<AllocatorLease>,
     pass: PassState,
@@ -1052,7 +1052,7 @@ impl fmt::Debug for CommandEncoder {
 #[derive(Debug)]
 pub struct CommandBuffer {
     raw: Direct3D12::ID3D12GraphicsCommandList,
-    /// bevy-render-targets patch: the allocator the list was recorded on is not reset
+    /// mythics-engine patch: the allocator the list was recorded on is not reset
     /// until the list has come back (see `AllocatorPool`).
     lease: AllocatorLease,
 }
@@ -1805,11 +1805,11 @@ impl crate::Surface for Surface {
     }
 }
 
-/// bevy-render-targets patch: why Windows took the device away, said once.
+/// mythics-engine patch: why Windows took the device away, said once.
 ///
 /// A failed call says only that the device is gone ("The GPU device instance has been
 /// suspended"); the reason is the device's to give: hung, driver error, reset, out of memory.
-/// With `BRT_DX12_DRED` set as the device was made ([`D3D12Lib::enable_removed_data`]) the
+/// With `MYTHICS_DX12_DRED` set as the device was made ([`D3D12Lib::enable_removed_data`]) the
 /// command lists that had not finished are listed with the last thing each ran, and what was
 /// at a faulting address. `child` is anything of the device's: a list, a queue, a buffer.
 pub(super) fn log_removed_reason<T: Interface>(child: &T) {
@@ -1879,7 +1879,7 @@ pub(super) fn log_removed_reason<T: Interface>(child: &T) {
                 log::error!("device removed: no command list of this device was part way through");
             }
         }
-        Err(err) => log::error!("device removed: no breadcrumbs ({err}); set BRT_DX12_DRED for them"),
+        Err(err) => log::error!("device removed: no breadcrumbs ({err}); set MYTHICS_DX12_DRED for them"),
     }
     if let Ok(fault) = unsafe { data.GetPageFaultAllocationOutput() } {
         if fault.PageFaultVA != 0 {
@@ -1905,7 +1905,7 @@ pub(super) fn log_removed_reason<T: Interface>(child: &T) {
     }
 }
 
-/// bevy-render-targets patch: what the device's command encoders share: its closed command
+/// mythics-engine patch: what the device's command encoders share: its closed command
 /// lists and its command allocators.
 ///
 /// wgpu-core opens a command list for every pass, and one more for the barriers before

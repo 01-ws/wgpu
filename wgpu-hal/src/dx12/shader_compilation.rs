@@ -373,7 +373,7 @@ fn compile_dxc(
 ) -> Result<crate::dx12::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_dxc");
 
-    // bevy-render-targets patch: DXC takes the source name as the main file's
+    // mythics-engine patch: DXC takes the source name as the main file's
     // name, and on Windows a name with `:` (or another character a file name
     // cannot have) is read as a path to a file that is not there: bevy_hanabi's
     // `hanabi:shader:utils` failed every pipeline with "error reading". The

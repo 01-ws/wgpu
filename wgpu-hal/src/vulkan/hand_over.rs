@@ -1,4 +1,4 @@
-//! bevy-render-targets patch: submissions handed to the driver from a thread of their own.
+//! mythics-engine patch: submissions handed to the driver from a thread of their own.
 //!
 //! `vkQueueSubmit` is a call of 0.1 ms with the drivers of Windows. RADV takes 1 ms and more
 //! for a frame of some fifty command buffers, and whoever submits stands still for it. What

@@ -58,7 +58,7 @@ use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
 
 const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 1;
 
-/// bevy-render-targets patch: set, a swapchain on Windows is given its acquire
+/// mythics-engine patch: set, a swapchain on Windows is given its acquire
 /// fence in every present mode, as it was before; unset, the default, only in
 /// `Fifo` and `FifoRelaxed` (`swapchain/native.rs`, `AcquireWait`).
 ///
@@ -538,7 +538,7 @@ struct DeviceShared {
     workarounds: Workarounds,
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
-    /// bevy-render-targets patch: the device's framebuffers, kept for as long as
+    /// mythics-engine patch: the device's framebuffers, kept for as long as
     /// their attachments' views live (see `FramebufferCache`).
     framebuffers: Mutex<FramebufferCache>,
     sampler_cache: Mutex<sampler::SamplerCache>,
@@ -554,11 +554,11 @@ struct DeviceShared {
 
     empty_descriptor_set_layout: vk::DescriptorSetLayout,
 
-    /// bevy-render-targets patch: the device's command pools, shared by its encoders one
+    /// mythics-engine patch: the device's command pools, shared by its encoders one
     /// command buffer at a time.
     command_pools: Mutex<CommandPools>,
 
-    /// bevy-render-targets patch: the thread that hands submissions to the driver.
+    /// mythics-engine patch: the thread that hands submissions to the driver.
     hand_over: hand_over::HandOver,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
@@ -569,11 +569,11 @@ struct DeviceShared {
 impl Drop for DeviceShared {
     fn drop(&mut self) {
         self.hand_over.close();
-        // bevy-render-targets patch: every command buffer holds the device, so none is left.
+        // mythics-engine patch: every command buffer holds the device, so none is left.
         for slot in self.command_pools.get_mut().slots.drain(..).flatten() {
             unsafe { self.raw.destroy_command_pool(slot.raw, None) };
         }
-        // bevy-render-targets patch: the framebuffers whose views were never destroyed.
+        // mythics-engine patch: the framebuffers whose views were never destroyed.
         for (_, raw) in self.framebuffers.get_mut().by_key.drain() {
             unsafe { self.raw.destroy_framebuffer(raw, None) };
         }
@@ -602,7 +602,7 @@ pub struct Device {
     #[cfg(feature = "renderdoc")]
     render_doc: crate::auxil::renderdoc::RenderDoc,
     counters: Arc<wgt::HalCounters>,
-    /// bevy-render-targets patch: see [`StagingPool`].
+    /// mythics-engine patch: see [`StagingPool`].
     staging_pool: Mutex<StagingPool>,
     // Struct members are dropped from first to last, put the Device last to ensure that
     // all resources that depends on it are destroyed before it like the mem_allocator
@@ -611,7 +611,7 @@ pub struct Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        // bevy-render-targets patch: the staging buffers kept idle go before the
+        // mythics-engine patch: the staging buffers kept idle go before the
         // allocator their memory came from.
         let classes = mem::take(&mut self.staging_pool.get_mut().classes);
         for (raw, allocation, _) in classes.into_iter().flatten() {
@@ -623,7 +623,7 @@ impl Drop for Device {
     }
 }
 
-/// bevy-render-targets patch: staging buffers kept for reuse.
+/// mythics-engine patch: staging buffers kept for reuse.
 ///
 /// wgpu-core makes one staging buffer for every `Queue::write_buffer` and
 /// `Queue::write_texture` (and for a buffer mapped when it is created) and
@@ -725,7 +725,7 @@ impl StagingPool {
     }
 }
 
-/// bevy-render-targets patch: set, no staging buffer is taken from or kept in
+/// mythics-engine patch: set, no staging buffer is taken from or kept in
 /// the device's pool (see `StagingPool`): each is made and destroyed, as in
 /// wgpu 30.0.2. For comparing the two in one run; read at each creation and
 /// destruction, and safe to change at any time.
@@ -840,7 +840,7 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        // bevy-render-targets patch: the semaphores are of submissions that may not have gone.
+        // mythics-engine patch: the semaphores are of submissions that may not have gone.
         self.device.hand_over.close();
         unsafe { self.relay_semaphores.lock().destroy(&self.device.raw) };
     }
@@ -894,7 +894,7 @@ enum BufferOwnership {
 pub struct Buffer {
     raw: vk::Buffer,
 
-    /// bevy-render-targets patch: for a staging buffer that goes back to the
+    /// mythics-engine patch: for a staging buffer that goes back to the
     /// device's pool when it is destroyed, the size of its class (see
     /// `StagingPool`).
     staging_class: Option<u64>,
@@ -1193,7 +1193,7 @@ impl FramebufferKey {
     }
 }
 
-/// bevy-render-targets patch: the device's framebuffers.
+/// mythics-engine patch: the device's framebuffers.
 ///
 /// wgpu keeps a framebuffer with the encoder that made it and destroys it when
 /// the encoder is reset, so every render pass of every frame is a
@@ -1245,7 +1245,7 @@ impl FramebufferCache {
     }
 }
 
-/// bevy-render-targets patch: set, a framebuffer is kept with the encoder that
+/// mythics-engine patch: set, a framebuffer is kept with the encoder that
 /// made it and destroyed at the encoder's reset, as in wgpu 30.0.2, and not
 /// with the device (see `FramebufferCache`). For comparing the two in one run;
 /// read once for each render pass, and safe to change at any time.
@@ -1292,7 +1292,7 @@ struct CommandPoolSlot {
     outstanding: u32,
 }
 
-/// bevy-render-targets patch: the device's command pools, shared by its encoders one
+/// mythics-engine patch: the device's command pools, shared by its encoders one
 /// command buffer at a time.
 ///
 /// Upstream gives every encoder a command pool of its own, with command buffers allocated
@@ -1330,7 +1330,7 @@ struct CommandPools {
     /// The fewest ready since the window began: those nothing recorded in during it.
     least_ready: usize,
     window_began: Option<std::time::Instant>,
-    /// Pools made and destroyed so far, for `BRT_VK_STATS`.
+    /// Pools made and destroyed so far, for `MYTHICS_VK_STATS`.
     made: u64,
     destroyed: u64,
 }
@@ -1459,9 +1459,9 @@ impl CommandPools {
         self.window_began = Some(now);
         let alive = self.slots.iter().flatten();
         let (pools, buffers) = (alive.clone().count(), alive.map(|slot| slot.all.len()).sum::<usize>());
-        if std::env::var_os("BRT_VK_STATS").is_some() {
+        if std::env::var_os("MYTHICS_VK_STATS").is_some() {
             log::warn!(
-                "BRT_VK_STATS: command pools {} ({} made, {} destroyed), command buffers {}, {} ready and unused in the window",
+                "MYTHICS_VK_STATS: command pools {} ({} made, {} destroyed), command buffers {}, {} ready and unused in the window",
                 pools,
                 self.made,
                 self.destroyed,
@@ -1500,7 +1500,7 @@ impl CommandPools {
     }
 }
 
-/// bevy-render-targets patch: a command buffer's hold on the pool it is, or was, recorded
+/// mythics-engine patch: a command buffer's hold on the pool it is, or was, recorded
 /// in (see [`CommandPools`]). Dropped when the command buffer comes back, or with a
 /// recording that was given up.
 struct CommandPoolHold {
@@ -1545,7 +1545,7 @@ impl fmt::Debug for CommandPoolHold {
 }
 
 impl DeviceShared {
-    /// bevy-render-targets patch: a command buffer in the initial state, and the hold on
+    /// mythics-engine patch: a command buffer in the initial state, and the hold on
     /// the pool it is recorded in (see [`CommandPools`]).
     fn lease_command_buffer(
         self: &Arc<Self>,
@@ -1631,14 +1631,14 @@ pub struct CommandEncoder {
 
     current_pipeline_is_multiview: bool,
 
-    /// bevy-render-targets patch: the hold on the pool `active` is recorded in (see
+    /// mythics-engine patch: the hold on the pool `active` is recorded in (see
     /// `CommandPools`).
     lease: Option<CommandPoolHold>,
 }
 
 impl Drop for CommandEncoder {
     fn drop(&mut self) {
-        // bevy-render-targets patch: the encoder has no command pool of its own. A recording
+        // mythics-engine patch: the encoder has no command pool of its own. A recording
         // it was in the middle of gives its pool back with `lease`.
         self.lease = None;
 
@@ -1647,7 +1647,7 @@ impl Drop for CommandEncoder {
         }
 
         for (_, view) in self.temp_texture_views.drain() {
-            // bevy-render-targets patch: with the framebuffers the device keeps for it.
+            // mythics-engine patch: with the framebuffers the device keeps for it.
             self.device.evict_framebuffers(view.identity);
             unsafe { self.device.raw.destroy_image_view(view.raw, None) };
         }
@@ -1676,7 +1676,7 @@ impl fmt::Debug for CommandEncoder {
 #[derive(Debug)]
 pub struct CommandBuffer {
     raw: vk::CommandBuffer,
-    /// bevy-render-targets patch: gives the pool it was recorded in back when dropped.
+    /// mythics-engine patch: gives the pool it was recorded in back when dropped.
     #[allow(dead_code, reason = "held for its drop")]
     hold: CommandPoolHold,
 }
@@ -2017,7 +2017,7 @@ impl crate::Queue for Queue {
             .map(|cmd| cmd.raw)
             .collect::<Vec<_>>();
 
-        // bevy-render-targets patch: the call is made by a thread of its own where it is long.
+        // mythics-engine patch: the call is made by a thread of its own where it is long.
         let submission = hand_over::Submission {
             queue: self.raw,
             commands: vk_cmd_buffers,
@@ -2211,7 +2211,7 @@ fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
     #[cfg(feature = "internal_error_panic")]
     panic!("Unexpected Vulkan error: {_err:?}");
 
-    // bevy-render-targets patch: upstream loses the device here without a
+    // mythics-engine patch: upstream loses the device here without a
     // word of which result the driver gave. It is named, once a result.
     log::error!("Vulkan gave a result wgpu-hal does not expect: {_err:?} ({})", _err.as_raw());
 
@@ -2221,7 +2221,7 @@ fn get_unexpected_err(_err: vk::Result) -> crate::DeviceError {
 
 /// Returns [`crate::DeviceError::OutOfMemory`].
 fn get_oom_err(_err: vk::Result) -> crate::DeviceError {
-    // bevy-render-targets patch: which call, and which of the two memories.
+    // mythics-engine patch: which call, and which of the two memories.
     crate::note_out_of_memory(&_err);
     crate::DeviceError::OutOfMemory
 }

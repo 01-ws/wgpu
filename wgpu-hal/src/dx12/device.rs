@@ -809,7 +809,7 @@ impl crate::Device for super::Device {
         &self,
         desc: &crate::CommandEncoderDescriptor<super::Queue>,
     ) -> Result<super::CommandEncoder, crate::DeviceError> {
-        // bevy-render-targets patch: an encoder has no allocator of its own (see
+        // mythics-engine patch: an encoder has no allocator of its own (see
         // `CommandPools`), so there is none to name.
         let _ = desc;
 

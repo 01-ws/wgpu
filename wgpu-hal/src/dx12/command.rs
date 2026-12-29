@@ -385,7 +385,7 @@ impl super::CommandEncoder {
     }
 }
 
-/// bevy-render-targets patch: whether command lists are given their labels as names.
+/// mythics-engine patch: whether command lists are given their labels as names.
 ///
 /// D3D12 copies a name for every list, every frame: a hundred and forty lists of a match took a
 /// tenth of a millisecond. The names are read by the debug layer, by a graphics debugger and by
@@ -396,7 +396,7 @@ fn lists_are_named(caps: &super::PrivateCapabilities) -> bool {
     caps.instance_flags
         .intersects(wgt::InstanceFlags::DEBUG | wgt::InstanceFlags::VALIDATION)
         || *ASKED.get_or_init(|| {
-            std::env::var_os("BRT_DX12_STATS").is_some() || std::env::var_os("BRT_DX12_DRED").is_some()
+            std::env::var_os("MYTHICS_DX12_STATS").is_some() || std::env::var_os("MYTHICS_DX12_DRED").is_some()
         })
 }
 
@@ -407,11 +407,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if super::suballocation::live::on() {
             super::suballocation::live::named("list", label);
         }
-        // bevy-render-targets patch: a loss on purpose (`BRT_TEST_DEVICE_LOSS`).
+        // mythics-engine patch: a loss on purpose (`MYTHICS_TEST_DEVICE_LOSS`).
         if crate::test_device_loss() {
             return Err(crate::DeviceError::Lost);
         }
-        // bevy-render-targets patch: the list is recorded on one of the device's allocators
+        // mythics-engine patch: the list is recorded on one of the device's allocators
         // (see `AllocatorPool`).
         let (lease, allocator) = self.command_pools.lease(&self.device)?;
         let allocator = &allocator;
@@ -446,7 +446,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             .into_device_result("Create command list")?
         };
 
-        // bevy-render-targets patch: a list is named where somebody reads the names.
+        // mythics-engine patch: a list is named where somebody reads the names.
         if let Some(label) = label.filter(|_| lists_are_named(&self.shared.private_caps)) {
             let _timed = super::suballocation::live::Timed::start(&super::suballocation::live::T_NAME);
             list.set_name(label)?;
@@ -486,7 +486,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
     unsafe fn reset_all<I: Iterator<Item = super::CommandBuffer>>(&mut self, command_buffers: I) {
         self.intermediate_copy_bufs.clear();
-        // bevy-render-targets patch: the lists go back to the device's pool, and each lets
+        // mythics-engine patch: the lists go back to the device's pool, and each lets
         // go of the allocator it was recorded on (see `CommandPools`).
         for cmd_buf in command_buffers {
             let super::CommandBuffer { raw, lease } = cmd_buf;

@@ -56,7 +56,7 @@ impl super::CommandEncoder {
         &mut self,
         key: super::FramebufferKey,
     ) -> Result<vk::Framebuffer, crate::DeviceError> {
-        // bevy-render-targets patch: the device keeps it, for as long as its
+        // mythics-engine patch: the device keeps it, for as long as its
         // attachments' views live (see `FramebufferCache`).
         if !super::FRAMEBUFFERS_PER_ENCODER.load(core::sync::atomic::Ordering::Relaxed) {
             return Ok(self.device.make_framebuffer(key));
@@ -112,11 +112,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
     type A = super::Api;
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
-        // bevy-render-targets patch: a loss on purpose (`BRT_TEST_DEVICE_LOSS`).
+        // mythics-engine patch: a loss on purpose (`MYTHICS_TEST_DEVICE_LOSS`).
         if crate::test_device_loss() {
             return Err(crate::DeviceError::Lost);
         }
-        // bevy-render-targets patch: the command buffer comes from one of the device's
+        // mythics-engine patch: the command buffer comes from one of the device's
         // pools, held for as long as it is recorded (see `CommandPools`).
         let (hold, raw) = self.device.lease_command_buffer()?;
         self.lease = Some(hold);
@@ -164,7 +164,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         // buffers to the discard pile.
         assert_ne!(self.active, vk::CommandBuffer::null());
 
-        // bevy-render-targets patch: its pool has it back at its next reset.
+        // mythics-engine patch: its pool has it back at its next reset.
         self.active = vk::CommandBuffer::null();
         self.lease = None;
     }
@@ -174,11 +174,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
         I: Iterator<Item = super::CommandBuffer>,
     {
         self.temp.clear();
-        // bevy-render-targets patch: each command buffer lets go of the pool it came from,
+        // mythics-engine patch: each command buffer lets go of the pool it came from,
         // and a pool all of whose command buffers are back is reset (see `CommandPools`).
         drop(cmd_bufs.collect::<alloc::vec::Vec<_>>());
         // Delete framebuffers from the framebuffer cache
-        // (bevy-render-targets patch: those the encoder kept, under
+        // (mythics-engine patch: those the encoder kept, under
         // `FRAMEBUFFERS_PER_ENCODER`; the device's stay.)
         for (_, framebuffer) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };

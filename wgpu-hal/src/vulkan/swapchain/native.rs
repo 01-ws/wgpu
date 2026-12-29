@@ -247,7 +247,7 @@ impl Surface for NativeSurface {
                     vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR => {
                         crate::SurfaceError::Other("Native window is in use")
                     }
-                    // bevy-render-targets patch: a driver that will not make
+                    // mythics-engine patch: a driver that will not make
                     // a swapchain for the window as it is now, and says no
                     // more than "unknown" (AMD's does for a window made
                     // exclusive fullscreen before it had a swapchain), has
@@ -273,7 +273,7 @@ impl Surface for NativeSurface {
         // https://github.com/gfx-rs/wgpu/issues/8310 and
         // https://github.com/gfx-rs/wgpu/issues/8354 for more details.
         //
-        // bevy-render-targets patch: and it is made only where frames are
+        // mythics-engine patch: and it is made only where frames are
         // shown in step with the display (the idea of gfx-rs/wgpu#10714; see
         // `ACQUIRE_FENCE_IN_EVERY_PRESENT_MODE`).
         let shown_in_step = matches!(
@@ -402,7 +402,7 @@ impl Drop for NativeSwapchain {
     }
 }
 
-// bevy-render-targets patch: when the acquired image is waited for
+// mythics-engine patch: when the acquired image is waited for
 // (patches/README.md, "Vulkan acquire wait on Windows").
 /// When the processor waits for the image an acquire asked for (Windows).
 ///
@@ -418,7 +418,7 @@ impl Drop for NativeSwapchain {
 ///
 /// `Late`, the default here, waits for it when the next frame begins: the
 /// processor is one frame ahead at most, as it is on DX12 with a frame
-/// latency of two. `BRT_VK_ACQUIRE=now|late|never` names another.
+/// latency of two. `MYTHICS_VK_ACQUIRE=now|late|never` names another.
 ///
 /// The tour of Beach House, Vulkan, 1600x900, at once against late: RX 6850M
 /// XT raster 73.1 to 116.7 FPS (1% low 34.9 to 62.2), Solari 82.0 to 110.9;
@@ -435,7 +435,7 @@ enum AcquireWait {
 
 fn acquire_wait() -> AcquireWait {
     static CHOSEN: std::sync::OnceLock<AcquireWait> = std::sync::OnceLock::new();
-    *CHOSEN.get_or_init(|| match std::env::var("BRT_VK_ACQUIRE").as_deref() {
+    *CHOSEN.get_or_init(|| match std::env::var("MYTHICS_VK_ACQUIRE").as_deref() {
         Ok("now") => AcquireWait::Now,
         Ok("never") => AcquireWait::Never,
         _ => AcquireWait::Late,
@@ -447,7 +447,7 @@ impl Swapchain for NativeSwapchain {
         profiling::scope!("Swapchain::release_resources");
         {
             profiling::scope!("vkDeviceWaitIdle");
-            // bevy-render-targets patch: what was submitted has gone, and nothing goes meanwhile.
+            // mythics-engine patch: what was submitted has gone, and nothing goes meanwhile.
             let _queue = device.shared.hand_over.queue();
             // We need to also wait until all presentation work is done. Because there is no way to portably wait until
             // the presentation work is done, we are forced to wait until the device is idle.
@@ -471,7 +471,7 @@ impl Swapchain for NativeSwapchain {
         }
 
         // We cannot take this by value, as the function returns `self`.
-        // bevy-render-targets patch: upstream panics here when a surface texture still holds a semaphore.
+        // mythics-engine patch: upstream panics here when a surface texture still holds a semaphore.
         // That happens after a device loss: wgpu-core keeps the acquired texture, because
         // neither presenting nor discarding it gets past its device check, and then drops the
         // surface with it. The semaphores it holds are left to go with the lost device.
@@ -711,7 +711,7 @@ impl Swapchain for NativeSwapchain {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
-            // bevy-render-targets patch: the submission that is waited for here has gone.
+            // mythics-engine patch: the submission that is waited for here has gone.
             let _queue = (queue.device.hand_over.queue())
                 .map_err(|error| crate::SurfaceError::from(map_host_device_oom_and_lost_err(error)))?;
             unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {

@@ -31,12 +31,12 @@ enum AllocationInner {
     /// This is only used for Intel Xe drivers, which have a bug that
     /// prevents suballocation from working correctly.
     Committed { size: u64 },
-    /// bevy-render-targets patch: a committed upload buffer that goes back to the
+    /// mythics-engine patch: a committed upload buffer that goes back to the
     /// [`UploadPool`] when it is freed. `size` is the size of its pool class.
     Pooled { size: u64 },
 }
 
-/// bevy-render-targets patch: committed upload buffers kept for reuse.
+/// mythics-engine patch: committed upload buffers kept for reuse.
 ///
 /// Without suballocation (Intel Iris Xe) every buffer is a committed resource,
 /// and creating or releasing one costs the driver close to 0.1 ms. wgpu-core
@@ -131,16 +131,16 @@ impl UploadPool {
 pub(crate) struct Allocation {
     inner: AllocationInner,
     ty: AllocationType,
-    /// bevy-render-targets patch: memory the CPU reaches (an upload or read-back buffer),
+    /// mythics-engine patch: memory the CPU reaches (an upload or read-back buffer),
     /// for [`live`]'s count.
     host: bool,
-    /// bevy-render-targets patch: the label a GPU buffer was made with, kept only while
-    /// `BRT_DX12_STATS` is set, for [`live`]'s tally of the buffers alive by label.
+    /// mythics-engine patch: the label a GPU buffer was made with, kept only while
+    /// `MYTHICS_DX12_STATS` is set, for [`live`]'s tally of the buffers alive by label.
     label: Option<std::boxed::Box<str>>,
 }
 
-/// bevy-render-targets patch: what this backend holds, logged every few seconds when
-/// `BRT_DX12_STATS` is set: buffers the CPU reaches and those it does not, textures, how many
+/// mythics-engine patch: what this backend holds, logged every few seconds when
+/// `MYTHICS_DX12_STATS` is set: buffers the CPU reaches and those it does not, textures, how many
 /// have memory of their own, what the allocator reserved for what it placed, the command
 /// allocators and lists made so far, and what Windows counts for the process on the GPU
 /// (local) and in system memory (non-local).
@@ -215,7 +215,7 @@ pub(crate) mod live {
 
     pub(crate) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("BRT_DX12_STATS").is_some())
+        *ON.get_or_init(|| std::env::var_os("MYTHICS_DX12_STATS").is_some())
     }
 
     pub(super) fn count(allocation: &super::Allocation, by: i64) {
@@ -315,7 +315,7 @@ impl Allocation {
 #[derive(Clone)]
 pub(crate) struct Allocator {
     inner: Arc<Mutex<gpu_allocator::d3d12::Allocator>>,
-    /// bevy-render-targets patch: see [`UploadPool`].
+    /// mythics-engine patch: see [`UploadPool`].
     upload_pool: Arc<Mutex<UploadPool>>,
     device_memblock_size: u64,
     host_memblock_size: u64,
@@ -435,7 +435,7 @@ impl<'a> DeviceAllocationContext<'a> {
 
         let mut raw_desc = conv::map_buffer_descriptor(desc);
 
-        // bevy-render-targets patch: wgpu-core's staging buffers are reused instead of created
+        // mythics-engine patch: wgpu-core's staging buffers are reused instead of created
         // and destroyed every frame (`UploadPool`), on every adapter.
         let pool_class = (location == MemoryLocation::CpuToGpu
             && desc.memory_flags.contains(crate::MemoryFlags::TRANSIENT))
@@ -498,7 +498,7 @@ impl<'a> DeviceAllocationContext<'a> {
         Ok((resource, allocation))
     }
 
-    /// bevy-render-targets patch: [`live`]'s line.
+    /// mythics-engine patch: [`live`]'s line.
     fn log_live(&self) {
         if !live::due() {
             return;
@@ -516,7 +516,7 @@ impl<'a> DeviceAllocationContext<'a> {
         let (non_local, non_local_budget) = segment(Dxgi::DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
         let report = self.mem_allocator.inner.lock().generate_report();
         log::warn!(
-            "BRT_DX12_STATS: CPU buffers {} in {} MiB ({} made), GPU buffers {} in {} MiB, textures {} in {} MiB, {} with memory of their own; placed {} MiB in {} MiB of {} blocks; command allocators {} ({} made), lists {} ({} made), {} lists in {} submits; Windows: local {local} of {local_budget} MiB, non-local {non_local} of {non_local_budget} MiB",
+            "MYTHICS_DX12_STATS: CPU buffers {} in {} MiB ({} made), GPU buffers {} in {} MiB, textures {} in {} MiB, {} with memory of their own; placed {} MiB in {} MiB of {} blocks; command allocators {} ({} made), lists {} ({} made), {} lists in {} submits; Windows: local {local} of {local_budget} MiB, non-local {non_local} of {non_local_budget} MiB",
             live::HOST_BUFFERS.load(Relaxed),
             mib(live::HOST_BYTES.load(Relaxed)),
             live::HOST_MADE.load(Relaxed),
@@ -535,9 +535,9 @@ impl<'a> DeviceAllocationContext<'a> {
             live::LISTS_SUBMITTED.load(Relaxed),
             live::SUBMITS.load(Relaxed),
         );
-        log::warn!("BRT_DX12_BUFFERS: {}", live::labelled());
-        log::warn!("BRT_DX12_NAMED: {}", live::take_named());
-        log::warn!("BRT_DX12_TIMERS: {}", live::take_timers());
+        log::warn!("MYTHICS_DX12_BUFFERS: {}", live::labelled());
+        log::warn!("MYTHICS_DX12_NAMED: {}", live::take_named());
+        log::warn!("MYTHICS_DX12_TIMERS: {}", live::take_timers());
     }
 
     pub(crate) fn create_texture(
@@ -613,7 +613,7 @@ impl<'a> DeviceAllocationContext<'a> {
         }
 
         match allocation.inner {
-            // bevy-render-targets patch: an upload buffer goes back to the pool. What the
+            // mythics-engine patch: an upload buffer goes back to the pool. What the
             // pool does not keep is released here, outside its lock.
             AllocationInner::Pooled { size } => {
                 let released = self.mem_allocator.upload_pool.lock().put(resource, size);
