@@ -27,6 +27,8 @@ mod device;
 mod library_from_metallib;
 mod surface;
 mod time;
+// mythics-engine patch: how long the chip was at work, and when a picture was seen.
+pub mod told;
 
 use alloc::{
     string::{String, ToString as _},
@@ -781,7 +783,18 @@ impl crate::Queue for Queue {
                 }
             };
 
+            // mythics-engine patch: how long the chip was at work.
+            let ran = block2::RcBlock::new(
+                |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // SAFETY: the buffer is Metal's own for as long as its handler runs.
+                    let buffer = unsafe { buffer.as_ref() };
+                    let from: f64 = unsafe { objc2::msg_send![buffer, GPUStartTime] };
+                    let until: f64 = unsafe { objc2::msg_send![buffer, GPUEndTime] };
+                    told::ran(from, until);
+                },
+            );
             for cmd_buffer in command_buffers {
+                unsafe { cmd_buffer.raw.addCompletedHandler(block2::RcBlock::as_ptr(&ran)) };
                 cmd_buffer.raw.commit();
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
@@ -809,6 +822,27 @@ impl crate::Queue for Queue {
             // because we immediately commit this buffer.
             let command_buffer = self.shared.raw.commandBuffer().unwrap();
             command_buffer.setLabel(Some(ns_string!("(wgpu internal) Present")));
+
+            // mythics-engine patch: when the picture was on the screen.
+            let handed = told::now();
+            let number = told::handed_over(handed);
+            let seen = block2::RcBlock::new(move |drawable: NonNull<objc2::runtime::AnyObject>| {
+                // SAFETY: the drawable is the system's own for as long as its handler runs.
+                let at: f64 =
+                    unsafe { objc2::msg_send![drawable.as_ref(), presentedTime] };
+                told::was_shown(number, handed, at);
+            });
+            // This buffer runs behind everything drawn into the picture.
+            let drawn = block2::RcBlock::new(
+                move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    // SAFETY: the buffer is Metal's own for as long as its handler runs.
+                    let at: f64 = unsafe { objc2::msg_send![buffer.as_ref(), GPUEndTime] };
+                    told::was_drawn(number, at);
+                },
+            );
+            unsafe { command_buffer.addCompletedHandler(block2::RcBlock::as_ptr(&drawn)) };
+            let _: () =
+                unsafe { objc2::msg_send![&*texture.drawable, addPresentedHandler: &*seen] };
 
             // https://developer.apple.com/documentation/quartzcore/cametallayer/1478157-presentswithtransaction?language=objc
             if !texture.present_with_transaction {
