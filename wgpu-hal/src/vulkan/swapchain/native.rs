@@ -447,6 +447,8 @@ impl Swapchain for NativeSwapchain {
         profiling::scope!("Swapchain::release_resources");
         {
             profiling::scope!("vkDeviceWaitIdle");
+            // bevy-render-targets patch: what was submitted has gone, and nothing goes meanwhile.
+            let _queue = device.shared.hand_over.queue();
             // We need to also wait until all presentation work is done. Because there is no way to portably wait until
             // the presentation work is done, we are forced to wait until the device is idle.
             let _ = unsafe {
@@ -709,6 +711,9 @@ impl Swapchain for NativeSwapchain {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
+            // bevy-render-targets patch: the submission that is waited for here has gone.
+            let _queue = (queue.device.hand_over.queue())
+                .map_err(|error| crate::SurfaceError::from(map_host_device_oom_and_lost_err(error)))?;
             unsafe { self.functor.queue_present(queue.raw, &vk_info) }.map_err(|error| {
                 match error {
                     vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,

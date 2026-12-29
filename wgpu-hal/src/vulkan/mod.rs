@@ -51,6 +51,9 @@ use wgt::InternalCounter;
 
 use semaphore_list::SemaphoreList;
 
+mod hand_over;
+pub use hand_over::SUBMISSIONS_HAVE_A_THREAD;
+
 use crate::vulkan::semaphore_list::{SemaphoreListMode, SemaphoreType};
 
 const MAX_TOTAL_ATTACHMENTS: usize = crate::MAX_COLOR_ATTACHMENTS * 2 + 1;
@@ -555,6 +558,9 @@ struct DeviceShared {
     /// command buffer at a time.
     command_pools: Mutex<CommandPools>,
 
+    /// bevy-render-targets patch: the thread that hands submissions to the driver.
+    hand_over: hand_over::HandOver,
+
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.
     drop_guard: Option<crate::DropGuard>,
@@ -562,6 +568,7 @@ struct DeviceShared {
 
 impl Drop for DeviceShared {
     fn drop(&mut self) {
+        self.hand_over.close();
         // bevy-render-targets patch: every command buffer holds the device, so none is left.
         for slot in self.command_pools.get_mut().slots.drain(..).flatten() {
             unsafe { self.raw.destroy_command_pool(slot.raw, None) };
@@ -833,6 +840,8 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
+        // bevy-render-targets patch: the semaphores are of submissions that may not have gone.
+        self.device.hand_over.close();
         unsafe { self.relay_semaphores.lock().destroy(&self.device.raw) };
     }
 }
@@ -2008,23 +2017,23 @@ impl crate::Queue for Queue {
             .map(|cmd| cmd.raw)
             .collect::<Vec<_>>();
 
-        let mut vk_info = vk::SubmitInfo::default().command_buffers(&vk_cmd_buffers);
-        let mut vk_timeline_info = mem::MaybeUninit::uninit();
-        vk_info = SemaphoreList::add_to_submit(
-            &mut wait_semaphores,
-            &mut signal_semaphores,
-            vk_info,
-            &mut vk_timeline_info,
-        );
-
-        profiling::scope!("vkQueueSubmit");
-        unsafe {
-            self.device
-                .raw
-                .queue_submit(self.raw, &[vk_info], fence_raw)
-                .map_err(map_host_device_oom_and_lost_err)?
+        // bevy-render-targets patch: the call is made by a thread of its own where it is long.
+        let submission = hand_over::Submission {
+            queue: self.raw,
+            commands: vk_cmd_buffers,
+            wait: wait_semaphores,
+            signal: signal_semaphores,
         };
-        Ok(())
+        let hand_over = &self.device.hand_over;
+        if fence_raw == vk::Fence::null()
+            && SUBMISSIONS_HAVE_A_THREAD.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            return unsafe { hand_over.give(&self.device.raw, submission) }
+                .map_err(map_host_device_oom_and_lost_err);
+        }
+        let _queue = hand_over.queue().map_err(map_host_device_oom_and_lost_err)?;
+        unsafe { submission.submit(&self.device.raw, fence_raw) }
+            .map_err(map_host_device_oom_and_lost_err)
     }
 
     unsafe fn present(
@@ -2042,6 +2051,7 @@ impl crate::Queue for Queue {
     }
 
     unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
+        let _queue = (self.device.hand_over.queue()).map_err(map_host_device_oom_and_lost_err)?;
         unsafe { self.device.raw.queue_wait_idle(self.raw) }
             .map_err(map_host_device_oom_and_lost_err)
     }
