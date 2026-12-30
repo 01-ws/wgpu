@@ -6,6 +6,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -67,6 +68,8 @@ pub struct Shown {
 /// One picture on its way to the screen, by [`now`]'s clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Picture {
+    /// The frame it is of, as [`drawing`] was last told when it was handed over.
+    pub of: u64,
     /// When it was handed over.
     pub handed: f64,
     /// When the chip had drawn it.
@@ -99,6 +102,7 @@ pub(super) fn handed_over(handed: f64) -> u64 {
         way.pictures.pop_front();
     }
     let picture = Picture {
+        of: DRAWING.load(Ordering::Relaxed),
         handed,
         drawn: 0.0,
         shown: 0.0,
@@ -119,21 +123,22 @@ pub(super) fn was_drawn(number: u64, at: f64) {
     of_picture(number, |(_, picture, _)| picture.drawn = at);
 }
 
-/// The pictures the screen has told of since this was last called, in their order, each with its
-/// number: they are counted from nought, one for each handed over.
-pub fn pictures() -> Vec<(u64, Picture)> {
+/// The pictures the screen has told of since this was last called, in their order.
+pub fn pictures() -> Vec<Picture> {
     let mut way = ON_THE_WAY.lock();
     let mut told = Vec::new();
-    while let Some((number, picture, true)) = way.pictures.front().copied() {
-        told.push((number, picture));
+    while let Some((_, picture, true)) = way.pictures.front().copied() {
+        told.push(picture);
         way.pictures.pop_front();
     }
     told
 }
 
-/// How many pictures have been handed over.
-pub fn pictures_handed_over() -> u64 {
-    ON_THE_WAY.lock().next
+static DRAWING: AtomicU64 = AtomicU64::new(0);
+
+/// The frame being drawn is this one: the picture handed over next is its.
+pub fn drawing(frame: u64) {
+    DRAWING.store(frame, Ordering::Relaxed);
 }
 
 struct Screen {
