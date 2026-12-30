@@ -4,11 +4,10 @@
 //! begun and ended, and when each picture was on the screen ([`shown`]). Both are said by
 //! the system once it knows, on a thread of its own.
 
-use alloc::collections::VecDeque;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 #[link(name = "QuartzCore", kind = "framework")]
 unsafe extern "C" {
@@ -63,87 +62,22 @@ pub struct Shown {
     pub longest: f64,
     /// Seconds from being handed over to being on the screen, all of them.
     pub waited: f64,
+    /// Seconds from when the picture's frame was begun ([`begin`]) to being on the screen, and
+    /// how many pictures that is known of.
+    pub since_begun: f64,
+    pub begun: u32,
 }
 
-/// One picture on its way to the screen, by [`now`]'s clock.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Picture {
-    /// The frame it is of, as [`drawing`] was last told when it was handed over.
-    pub of: u64,
-    /// When it was handed over.
-    pub handed: f64,
-    /// When the chip had drawn it.
-    pub drawn: f64,
-    /// When it was on the screen; nought where it never was.
-    pub shown: f64,
-}
-
-/// The pictures handed over, in their order, each with its number and whether the screen has
-/// told of it. Those nobody asks for ([`pictures`]) are let go.
-struct OnTheWay {
-    next: u64,
-    pictures: VecDeque<(u64, Picture, bool)>,
-}
-
-static ON_THE_WAY: Mutex<OnTheWay> = Mutex::new(OnTheWay {
-    next: 0,
-    pictures: VecDeque::new(),
-});
-
-/// The most pictures kept for who asks.
-const KEPT: usize = 64;
-
-/// A picture is handed over now: its number.
-pub(super) fn handed_over(handed: f64) -> u64 {
-    let mut way = ON_THE_WAY.lock();
-    let number = way.next;
-    way.next += 1;
-    if way.pictures.len() >= KEPT {
-        way.pictures.pop_front();
-    }
-    let picture = Picture {
-        of: DRAWING.load(Ordering::Relaxed),
-        handed,
-        drawn: 0.0,
-        shown: 0.0,
-    };
-    way.pictures.push_back((number, picture, false));
-    number
-}
-
-fn of_picture(number: u64, tell: impl FnOnce(&mut (u64, Picture, bool))) {
-    let mut way = ON_THE_WAY.lock();
-    if let Some(picture) = way.pictures.iter_mut().find(|(of, ..)| *of == number) {
-        tell(picture);
-    }
-}
-
-/// The chip had drawn it.
-pub(super) fn was_drawn(number: u64, at: f64) {
-    of_picture(number, |(_, picture, _)| picture.drawn = at);
-}
-
-/// The pictures the screen has told of since this was last called, in their order.
-pub fn pictures() -> Vec<Picture> {
-    let mut way = ON_THE_WAY.lock();
-    let mut told = Vec::new();
-    while let Some((_, picture, true)) = way.pictures.front().copied() {
-        told.push(picture);
-        way.pictures.pop_front();
-    }
-    told
-}
-
-static DRAWING: AtomicU64 = AtomicU64::new(0);
-
-/// The frame being drawn is this one: the picture handed over next is its.
-pub fn drawing(frame: u64) {
-    DRAWING.store(frame, Ordering::Relaxed);
-}
+/// Frames whose beginnings are kept: more are never under way.
+const KEPT: usize = 32;
 
 struct Screen {
     last: f64,
     told: Shown,
+    /// The newest frame whose picture was shown or passed over.
+    done: u64,
+    /// When each of the last frames was begun, by its number.
+    begun: [(u64, f64); KEPT],
 }
 
 static SCREEN: Mutex<Screen> = Mutex::new(Screen {
@@ -155,21 +89,54 @@ static SCREEN: Mutex<Screen> = Mutex::new(Screen {
         apart_squared: 0.0,
         longest: 0.0,
         waited: 0.0,
+        since_begun: 0.0,
+        begun: 0,
     },
+    done: 0,
+    begun: [(0, 0.0); KEPT],
 });
 
-/// A picture handed over at `handed` was shown at `at`; at nought it never was.
-pub(super) fn was_shown(number: u64, handed: f64, at: f64) {
-    of_picture(number, |(_, picture, told)| {
-        picture.shown = at;
-        *told = true;
-    });
+/// Woken with every picture that was shown or passed over.
+static A_PICTURE_IS_DONE: Condvar = Condvar::new();
+
+/// The frame being drawn ([`drawing`]).
+static DRAWING: AtomicU64 = AtomicU64::new(0);
+
+/// Frame number `frame` begins: numbers go up by one, from one.
+pub fn begin(frame: u64) {
+    SCREEN.lock().begun[frame as usize % KEPT] = (frame, now());
+}
+
+/// The picture handed over next is this frame's.
+pub fn drawing(frame: u64) {
+    DRAWING.store(frame, Ordering::Relaxed);
+}
+
+/// The frame whose picture is being handed over.
+pub(super) fn drawn_now() -> u64 {
+    DRAWING.load(Ordering::Relaxed)
+}
+
+/// Waits until the picture of frame `frame` or of a later one has been shown or passed over, and
+/// no longer than `at_most`. Says whether it has.
+pub fn wait_until_seen(frame: u64, at_most: Duration) -> bool {
     let mut screen = SCREEN.lock();
+    !A_PICTURE_IS_DONE
+        .wait_while_for(&mut screen, |screen| screen.done < frame, at_most)
+        .timed_out()
+}
+
+/// The picture of `frame`, handed over at `handed`, was shown at `at`; at nought it never was.
+pub(super) fn was_shown(frame: u64, handed: f64, at: f64) {
+    let mut screen = SCREEN.lock();
+    screen.done = screen.done.max(frame);
+    A_PICTURE_IS_DONE.notify_all();
     if at <= 0.0 {
         screen.told.skipped += 1;
         return;
     }
     let apart = at - screen.last;
+    let begun = screen.begun[frame as usize % KEPT];
     if screen.last > 0.0 && apart > 0.0 {
         let told = &mut screen.told;
         told.shown += 1;
@@ -177,6 +144,10 @@ pub(super) fn was_shown(number: u64, handed: f64, at: f64) {
         told.apart_squared += apart * apart;
         told.longest = told.longest.max(apart);
         told.waited += at - handed;
+        if begun.0 == frame && at > begun.1 {
+            told.since_begun += at - begun.1;
+            told.begun += 1;
+        }
     }
     screen.last = screen.last.max(at);
 }

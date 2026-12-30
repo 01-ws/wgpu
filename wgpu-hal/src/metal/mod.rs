@@ -825,22 +825,13 @@ impl crate::Queue for Queue {
 
             // mythics-engine patch: when the picture was on the screen.
             let handed = told::now();
-            let number = told::handed_over(handed);
+            let frame = told::drawn_now();
             let seen = block2::RcBlock::new(move |drawable: NonNull<objc2::runtime::AnyObject>| {
                 // SAFETY: the drawable is the system's own for as long as its handler runs.
                 let at: f64 =
                     unsafe { objc2::msg_send![drawable.as_ref(), presentedTime] };
-                told::was_shown(number, handed, at);
+                told::was_shown(frame, handed, at);
             });
-            // This buffer runs behind everything drawn into the picture.
-            let drawn = block2::RcBlock::new(
-                move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                    // SAFETY: the buffer is Metal's own for as long as its handler runs.
-                    let at: f64 = unsafe { objc2::msg_send![buffer.as_ref(), GPUEndTime] };
-                    told::was_drawn(number, at);
-                },
-            );
-            unsafe { command_buffer.addCompletedHandler(block2::RcBlock::as_ptr(&drawn)) };
             let _: () =
                 unsafe { objc2::msg_send![&*texture.drawable, addPresentedHandler: &*seen] };
 
